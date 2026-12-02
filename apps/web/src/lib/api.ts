@@ -1,6 +1,7 @@
 import type {
   Account,
   AccountInput,
+  AccountSaveResult,
   AccountListResponse,
   AccountTypesResponse,
   Platform,
@@ -94,7 +95,7 @@ export function getAccounts(filters: {
 }
 
 export function createAccount(input: AccountInput) {
-  return request<{ account: Account }>('/api/accounts', {
+  return request<{ account: AccountSaveResult }>('/api/accounts', {
     method: 'POST',
     body: JSON.stringify(input),
   })

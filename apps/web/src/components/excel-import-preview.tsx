@@ -35,6 +35,9 @@ const FIELDS: FieldDef[] = [
   { key: 'profileUrl', label: '账号链接', required: true, synonyms: ['profileurl', 'url', 'link', '主页', '链接', '地址', 'profile', '主页链接', '账号链接'] },
 ]
 
+// 只用于展示兜底：链接解析失败时，异常清单要能显示表格里原本写的账号名。
+const ACCOUNT_SYNONYMS = ['账号', '账户', '用户名', '博主', '名称', 'handle', 'account', 'name']
+
 const NONE = '__none__'
 
 function norm(value: unknown): string {
@@ -351,21 +354,23 @@ function validateLink(raw: string, platform: string): {
   }
 }
 
-function normalizeRow(row: string[], mapping: Mapping) {
+function normalizeRow(row: string[], mapping: Mapping, rawAccount = '') {
   const issues: string[] = []
   const rawPlatform = platformCode(cell(row, mapping.platform))
   const link = validateLink(cell(row, mapping.profileUrl), rawPlatform)
   const platform = rawPlatform || link.platform
-  const handle = link.url ? handleFromUrl(link.url, platform) : ''
+  // 链接不合格时不从路径里硬猜账号标识：/share/xxx、/add/xxx 会猜出 share、add 这种假账号。
+  const handle = link.status === 'invalid' || !link.url ? '' : handleFromUrl(link.url, platform)
 
   if (!platform) issues.push('缺少平台')
   if (link.status === 'invalid') issues.push(link.message)
-  if (!handle) issues.push('无法从链接提取账号标识')
+  if (!handle && link.status !== 'invalid') issues.push('无法从链接提取账号标识')
 
   return {
     platform,
     platformText: platform ? platformLabel(platform) : '',
     handle,
+    rawAccount,
     displayName: '',
     profileUrl: link.url,
     accountType: '',
@@ -404,6 +409,9 @@ export function ExcelImportPreview({
   const [error, setError] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const [platformFilter, setPlatformFilter] = useState('all')
+  const [onlyIssues, setOnlyIssues] = useState(false)
+  // 异常默认展开：跳过的行必须能看到是哪一行、为什么跳过。
+  const [showIssues, setShowIssues] = useState(true)
   const [importing, setImporting] = useState(false)
   const [accountType, setAccountType] = useState('')
   const [newAccountType, setNewAccountType] = useState('')
@@ -419,16 +427,37 @@ export function ExcelImportPreview({
     [matrix, headerRow],
   )
   const dataRows = useMemo(
-    () => matrix.slice(headerRow + 1).filter((row) => row.some((value) => String(value || '').trim() !== '')),
+    // 保留 Excel 原始行号，异常清单和表格都要用它定位文件里的具体行。
+    () => matrix
+      .slice(headerRow + 1)
+      .map((row, index) => ({ row, excelRow: headerRow + index + 2 }))
+      .filter((item) => item.row.some((value) => String(value || '').trim() !== '')),
     [matrix, headerRow],
   )
   const normalizedRows = useMemo(
-    () => dataRows.map((row) => normalizeRow(row, mapping)),
-    [dataRows, mapping],
+    () => {
+      const rawHeaders = (matrix[headerRow] || []).map((value) => norm(value))
+      const accountColumn = rawHeaders.findIndex((header) => header && ACCOUNT_SYNONYMS.some((syn) => header.includes(norm(syn))))
+      return dataRows.map((item) => ({
+        ...normalizeRow(
+          item.row,
+          mapping,
+          accountColumn >= 0 ? String(item.row[accountColumn] ?? '').trim() : '',
+        ),
+        excelRow: item.excelRow,
+      }))
+    },
+    [dataRows, mapping, matrix, headerRow],
   )
-  const preview = useMemo(() => normalizedRows.slice(0, 50), [normalizedRows])
   const validRows = useMemo(() => normalizedRows.filter((row) => row.issues.length === 0), [normalizedRows])
   const invalidRows = useMemo(() => normalizedRows.filter((row) => row.issues.length > 0), [normalizedRows])
+  // 预览 = 前 50 行 + 全部异常行，避免异常行因超出 50 行而在界面上完全看不到。
+  const preview = useMemo(() => {
+    const head = normalizedRows.slice(0, 50)
+    const headRows = new Set(head.map((row) => row.excelRow))
+    return [...head, ...invalidRows.filter((row) => !headRows.has(row.excelRow))]
+      .sort((a, b) => a.excelRow - b.excelRow)
+  }, [normalizedRows, invalidRows])
   const resolvedAccountType = accountType === '__new__' ? newAccountType.trim() : accountType
   const platformOptions = useMemo(() => {
     const options = new Map<string, string>()
@@ -439,13 +468,17 @@ export function ExcelImportPreview({
     return [...options.entries()].map(([code, label]) => ({ code, label }))
   }, [normalizedRows])
   const filteredPreview = useMemo(
-    () => platformFilter === 'all'
-      ? preview
-      : preview.filter((row) => (row.platform || '__unknown__') === platformFilter),
-    [preview, platformFilter],
+    () => {
+      const rows = onlyIssues ? preview.filter((row) => row.issues.length > 0) : preview
+      return platformFilter === 'all'
+        ? rows
+        : rows.filter((row) => (row.platform || '__unknown__') === platformFilter)
+    },
+    [preview, platformFilter, onlyIssues],
   )
-  const issueCount = useMemo(() => filteredPreview.filter((row) => row.issues.length > 0).length, [filteredPreview])
-  const invalidLinkCount = useMemo(() => filteredPreview.filter((row) => row.linkStatus === 'invalid').length, [filteredPreview])
+  // 计数基于全部数据行，不受“只看异常/平台筛选”影响，否则数字会和按钮上的跳过数对不上。
+  const issueCount = invalidRows.length
+  const invalidLinkCount = useMemo(() => normalizedRows.filter((row) => row.linkStatus === 'invalid').length, [normalizedRows])
   const otherIssueCount = issueCount - invalidLinkCount
   const headerOptions = useMemo(
     () => matrix.slice(0, 12).map((row, index) => ({
@@ -464,6 +497,7 @@ export function ExcelImportPreview({
     setMatrix(rows)
     setHeaderRow(selectedHeader)
     setMapping(guessMapping((rows[selectedHeader] || []).map((value) => String(value ?? ''))))
+    setOnlyIssues(false)
   }
 
   const loadFile = async (file: File) => {
@@ -702,14 +736,23 @@ export function ExcelImportPreview({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>共 {dataRows.length} 行，当前显示 {filteredPreview.length} 行</span>
-                {invalidLinkCount ? (
-                  <Badge variant="outline" className="border-rose-200 bg-rose-50 text-rose-700">{invalidLinkCount} 个链接不符合标准</Badge>
+                {issueCount ? (
+                  <Badge variant="outline" className="border-rose-200 bg-rose-50 text-rose-700">{issueCount} 行有异常，不会导入</Badge>
                 ) : null}
                 {otherIssueCount > 0 ? (
                   <Badge variant="outline" className="border-amber-200 bg-amber-50 text-amber-800">{otherIssueCount} 行其他问题</Badge>
                 ) : null}
               </div>
               <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant={onlyIssues ? 'default' : 'outline'}
+                  className="h-8 whitespace-nowrap text-xs"
+                  onClick={() => setOnlyIssues((value) => !value)}
+                  disabled={!issueCount}
+                >
+                  只看异常{issueCount ? `（${issueCount}）` : ''}
+                </Button>
                 <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">平台</span>
                 <Select value={platformFilter} onValueChange={setPlatformFilter}>
                   <SelectTrigger className="h-8 w-[150px] text-xs"><SelectValue /></SelectTrigger>
@@ -723,17 +766,41 @@ export function ExcelImportPreview({
               </div>
             </div>
 
-            {invalidLinkCount ? (
-              <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800">
-                <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
-                <span>有 {invalidLinkCount} 个账号链接不是平台标准主页格式，已在表格中整行标红；请先处理这些链接。</span>
+            {invalidRows.length ? (
+              <div className="overflow-hidden rounded-xl border border-rose-200 bg-rose-50/60">
+                <button
+                  type="button"
+                  onClick={() => setShowIssues((value) => !value)}
+                  className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-xs text-rose-800"
+                >
+                  <CircleAlert className="size-3.5 shrink-0" />
+                  <span className="font-medium">{invalidRows.length} 行有异常，导入时会被跳过</span>
+                  <span className="ml-auto text-[11px] text-rose-600">{showIssues ? '收起原因' : '展开原因'}</span>
+                </button>
+                {showIssues ? (
+                  <ul className="max-h-[180px] space-y-1.5 overflow-auto border-t border-rose-200/70 bg-white/70 px-3 py-2">
+                    {invalidRows.map((row) => (
+                      <li key={row.excelRow} className="text-[11px] leading-5 text-rose-900">
+                        <span className="font-medium">Excel 第 {row.excelRow} 行</span>
+                        <span className="mx-1 text-rose-300">·</span>
+                        {row.platformText || '未识别平台'} / {row.handle || row.rawAccount || '未识别账号'}
+                        <span className="mx-1 text-rose-300">·</span>
+                        <span className="font-medium">{row.issues.join('；')}</span>
+                        {row.profileUrl ? (
+                          <span className="ml-1 break-all text-rose-500/90">{row.profileUrl}</span>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
               </div>
             ) : null}
 
             <div className="max-h-[360px] overflow-auto rounded-xl border border-border/80">
-              <Table className="min-w-[980px]">
+              <Table className="min-w-[1040px]">
                 <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow className="bg-muted/40 hover:bg-muted/40">
+                    <TableHead className="w-[64px]">行</TableHead>
                     <TableHead className="w-[92px]">平台</TableHead>
                     <TableHead>提取的账号标识</TableHead>
                     <TableHead>显示名称</TableHead>
@@ -752,8 +819,13 @@ export function ExcelImportPreview({
                         row.linkStatus === 'warning' && 'bg-amber-50/35 hover:bg-amber-50/60',
                       )}
                     >
+                      <TableCell className="text-[11px] text-muted-foreground">{row.excelRow}</TableCell>
                       <TableCell className="text-xs">{row.platformText || <span className="text-rose-600">缺失</span>}</TableCell>
-                      <TableCell className="text-xs font-medium">{row.handle || <span className="text-rose-600">缺失</span>}</TableCell>
+                      <TableCell className="text-xs font-medium">
+                        {row.handle || (row.rawAccount
+                          ? <span className="text-muted-foreground">{row.rawAccount}</span>
+                          : <span className="text-rose-600">缺失</span>)}
+                      </TableCell>
                       <TableCell className="text-xs text-muted-foreground">{row.displayName || '—'}</TableCell>
                       <TableCell className={cn('max-w-[340px]', row.linkStatus === 'invalid' && 'bg-rose-100/50')}>
                         <span
@@ -796,8 +868,8 @@ export function ExcelImportPreview({
                   ))}
                   {!filteredPreview.length ? (
                     <TableRow>
-                      <TableCell colSpan={7} className="py-10 text-center text-xs text-muted-foreground">
-                        当前平台没有可预览的数据
+                      <TableCell colSpan={8} className="py-10 text-center text-xs text-muted-foreground">
+                        {onlyIssues ? '当前筛选条件下没有异常行' : '当前平台没有可预览的数据'}
                       </TableCell>
                     </TableRow>
                   ) : null}
@@ -818,7 +890,7 @@ export function ExcelImportPreview({
             {fileName ? (
               <Button onClick={submitImport} disabled={!validRows.length || !resolvedAccountType || importing} className="gap-1.5">
                 {importing ? <LoaderCircle className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
-                导入 {validRows.length} 个有效账号{invalidRows.length ? `（跳过 ${invalidRows.length} 行）` : ''}
+                导入 {validRows.length} 个有效账号{invalidRows.length ? `（跳过 ${invalidRows.length} 行，原因见上方清单）` : ''}
               </Button>
             ) : null}
           </div>

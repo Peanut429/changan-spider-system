@@ -282,6 +282,16 @@ export type AccountInput = {
   active: boolean
 }
 
+/**
+ * 新增账号的返回：同平台同 handle 已存在时后端会复用原账号并只追加分组，
+ * 此时 merged=true，mergedGroups 是本次真正新加进去的分组。
+ */
+export type AccountSaveResult = Account & {
+  merged?: boolean
+  mergedGroups?: string[]
+  existingProfileUrl?: string | null
+}
+
 export type CreateTaskInput = {
   platformId: string
   accountType: string

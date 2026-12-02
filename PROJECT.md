@@ -1,0 +1,28 @@
+# PROJECT.md
+
+## 当前进度
+
+- 2026-11-27 `apps/web/src/components/excel-import-preview.tsx`：Excel 导入预览的异常行不再被截断。
+  - 预览改为「前 50 行 + 全部异常行」（原来只渲染前 50 行，异常行超出行数就完全不可见）。
+  - 新增「只看异常（N）」筛选；新增可折叠异常清单：Excel 行号 / 平台 / 原始账号 / 原因 / 链接，默认展开。
+  - 异常计数改为全量统计（原来只算前 50 行，与按钮上的「跳过 N 行」对不上）。
+  - 表格新增「行」列，显示 Excel 原始行号，方便回文件里定位。
+  - 链接不合格时不再从路径硬猜账号标识（`/share/x`、`/add/x` 曾显示成 `share`、`add`），改为显示表格里原本的账号名兜底。
+- 2026-11-27 手动「添加账号」不再因「同平台同 handle 已存在」直接报错（`api.server.ts` 的 `saveAccount`）：
+  - 账号是平台级实体、分组只是标签，所以命中已有账号时改为复用原记录、只追加所选分组（`on conflict do nothing`），不再 insert 撞 `uq_social_accounts_platform_handle`。
+  - 不复用时不覆盖原账号的显示名 / 主页链接；返回 `merged / mergedGroups / existingProfileUrl`，前端 toast 提示「已在号库中，已加入分组 X」并说明保留了原链接。
+  - Excel 导入（`importAccounts`）本来就是复用 + 追加分组，两条入口行为现在一致。
+
+## 待办
+
+- `platformCode` 映射缺 `TicTok` 拼写（`中东非周报账号.xlsx` 里有 6 处），目前靠「从链接识别平台」兜底；链接列为空会误判「缺少平台」。
+- 系统只支持 YouTube/IG/X/FB/TikTok/LinkedIn，Snapchat 账号只能被跳过；要支持需在平台侧新增。
+- Facebook 分享短链（如 `facebook.com/share/15W8hriw5D`）无法自动还原成主页链接，只能人工换成标准主页。
+- 线上/部署实例需要重新构建部署后才会带上本次改动。
+- 「添加账号」里账号类型默认选中第一个类型（总部），新建时容易误挂分组；是否需要改成「默认不选」待定。
+
+## 踩过的坑
+
+- 预览原先只渲染前 50 行，异常计数也只统计这 50 行，所以「跳过 2 行」在界面上完全看不到是哪两行；统计口径必须用全量 `normalizedRows`。
+- 本机 3000 端口被别的项目（sungrow）占着，`pnpm dev:web` 会自动换到 3001；界面验证用 `.ui-review` 的 python playwright + `channel="chrome"`，默认 base 路径是 `/social-data/`。
+- `apps/web/.env` 直连阿里云生产库（`changan_social_data`），本机没有 Postgres、Docker 也没起，所以接口级验证只能用真实库 + 可回滚 SQL（事务里 `rollback`）或零副作用请求（提交已存在的账号 + 已存在的分组）；`pnpm dev:web` 起的临时实例要记得关。

@@ -1495,6 +1495,11 @@ async function saveAccount(
     }
 
     let accountId = existingId || "";
+    // 同一平台同一 handle 就是同一个账号：换分组再添加时复用已有记录、只追加分组，
+    // 不再让 (platform_id, handle) 唯一键把“另一个分组下没有这个账号”变成报错。
+    let mergedIntoExisting = false;
+    let existingProfileUrl: string | null = null;
+    const addedGroups: string[] = [];
     if (existingId) {
       const updated = await client.query(
         `update social_accounts
@@ -1506,24 +1511,48 @@ async function saveAccount(
       );
       if (!updated.rows.length) throw new Error("账号不存在");
     } else {
-      accountId = prefixedId("account");
-      const now = Date.now();
-      await client.query(
-        `insert into social_accounts(
-           id, platform_id, handle, display_name, profile_url, active,
-           metadata_json, created_ts_ms, updated_ts_ms, account_type
-         ) values ($1, $2, $3, $4, $5, $6, '{}'::jsonb, $7, $7, $8)`,
-        [accountId, platformId, handle, displayName, profileUrl, active, now, primaryType],
+      const sameAccount = await client.query(
+        "select id, profile_url from social_accounts where platform_id = $1 and handle = $2",
+        [platformId, handle],
       );
+      if (sameAccount.rows.length) {
+        accountId = sameAccount.rows[0].id;
+        mergedIntoExisting = true;
+        existingProfileUrl = sameAccount.rows[0].profile_url ?? null;
+      } else {
+        accountId = prefixedId("account");
+        const now = Date.now();
+        await client.query(
+          `insert into social_accounts(
+             id, platform_id, handle, display_name, profile_url, active,
+             metadata_json, created_ts_ms, updated_ts_ms, account_type
+           ) values ($1, $2, $3, $4, $5, $6, '{}'::jsonb, $7, $7, $8)`,
+          [accountId, platformId, handle, displayName, profileUrl, active, now, primaryType],
+        );
+      }
     }
 
-    await client.query("delete from account_category_members where account_id = $1", [accountId]);
     const now = Date.now();
-    for (const category of categories) {
-      await client.query(
-        "insert into account_category_members(account_id, category_id, created_ts_ms) values ($1, $2, $3)",
-        [accountId, category.id, now],
-      );
+    if (mergedIntoExisting) {
+      // 复用时只追加分组：删掉重插会把账号在其他分组里的归属一起丢掉。
+      for (const category of categories) {
+        const inserted = await client.query(
+          `insert into account_category_members(account_id, category_id, created_ts_ms)
+           values ($1, $2, $3)
+           on conflict (account_id, category_id) do nothing
+           returning account_id`,
+          [accountId, category.id, now],
+        );
+        if (inserted.rows.length) addedGroups.push(category.name);
+      }
+    } else {
+      await client.query("delete from account_category_members where account_id = $1", [accountId]);
+      for (const category of categories) {
+        await client.query(
+          "insert into account_category_members(account_id, category_id, created_ts_ms) values ($1, $2, $3)",
+          [accountId, category.id, now],
+        );
+      }
     }
 
     await client.query("commit");
@@ -1538,7 +1567,13 @@ async function saveAccount(
       [accountId],
     );
 
-    return accountDto(saved.rows[0]);
+    const dto: Json = accountDto(saved.rows[0]);
+    if (mergedIntoExisting) {
+      dto.merged = true;
+      dto.mergedGroups = addedGroups;
+      dto.existingProfileUrl = existingProfileUrl;
+    }
+    return dto;
   } catch (error) {
     await client.query("rollback").catch(() => {});
     throw error;

@@ -108,8 +108,23 @@ export function AccountDialog({
         await updateAccount(account.id, input)
         toast.success('账号已更新')
       } else {
-        await createAccount(input)
-        toast.success('账号已添加')
+        const { account: saved } = await createAccount(input)
+        if (saved.merged) {
+          // 同平台同 handle 是同一个账号：这里复用原账号并补上所选分组，不是新建。
+          const groups = saved.mergedGroups?.length ? saved.mergedGroups.join('、') : ''
+          toast.success(
+            groups
+              ? `「${saved.handle}」已在号库中，已加入分组「${groups}」`
+              : `「${saved.handle}」已在号库中，且已属于所选分组`,
+            {
+              description: saved.existingProfileUrl && saved.existingProfileUrl !== input.profileUrl
+                ? `已保留原有主页链接：${saved.existingProfileUrl}`
+                : undefined,
+            },
+          )
+        } else {
+          toast.success('账号已添加')
+        }
       }
       onOpenChange(false)
       onSaved()
