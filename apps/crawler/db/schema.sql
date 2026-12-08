@@ -9,6 +9,7 @@
 
 drop table if exists comment_jobs cascade;
 drop table if exists scrape_tasks cascade;
+drop table if exists task_schedules cascade;
 drop table if exists account_category_members cascade;
 drop table if exists account_categories cascade;
 drop table if exists scrape_event_logs cascade;
@@ -330,12 +331,53 @@ create table comment_jobs (
 create index idx_comment_jobs_status on comment_jobs (status, created_ts_ms desc);
 create index idx_comment_jobs_created on comment_jobs (created_ts_ms desc);
 
--- 13. 任务队列（平台/分类/参数都从数据库来）
+-- 13. 周期任务计划（到点动态生成 scrape_tasks）
+create table task_schedules (
+  id text primary key,
+  name text not null,
+  enabled boolean not null default true,
+  category_id text not null references account_categories(id),
+  platform_mode text not null default 'all_active',
+  platform_ids jsonb not null default '[]'::jsonb,
+  task_limit int not null default 0,
+  priority int not null default 100,
+  timezone text not null default 'Asia/Shanghai',
+  cadence_type text not null,
+  cadence_config jsonb not null default '{}'::jsonb,
+  window_mode text not null,
+  window_config jsonb not null default '{}'::jsonb,
+  next_run_at_ms bigint,
+  last_triggered_at_ms bigint,
+  last_run_date text,
+  last_task_count int not null default 0,
+  last_error text,
+  created_ts_ms bigint not null,
+  updated_ts_ms bigint not null,
+  constraint ck_task_schedules_platform_mode check (
+    platform_mode in ('all_active', 'selected')
+  ),
+  constraint ck_task_schedules_cadence_type check (
+    cadence_type in ('daily', 'weekly', 'monthly')
+  ),
+  constraint ck_task_schedules_window_mode check (
+    window_mode in ('fixed_start', 'rolling_days', 'previous_month')
+  ),
+  constraint ck_task_schedules_limit check (task_limit >= 0),
+  constraint ck_task_schedules_priority check (priority between 0 and 1000)
+);
+create index idx_task_schedules_due
+  on task_schedules (enabled, next_run_at_ms)
+  where enabled = true and next_run_at_ms is not null;
+create index idx_task_schedules_category on task_schedules (category_id);
+
+-- 14. 任务队列（平台/分类/参数都从数据库来）
 create table scrape_tasks (
   id text primary key,
   platform_id text not null references platforms(id),
   category_id text references account_categories(id),
   account_type text,
+  schedule_id text references task_schedules(id) on delete set null,
+  schedule_run_date text,
   params jsonb not null default '{}'::jsonb,
   priority int not null default 100,
   status text not null default 'pending',
@@ -355,3 +397,7 @@ create table scrape_tasks (
 create index idx_scrape_tasks_claim on scrape_tasks (status, priority, scheduled_at_ms, created_ts_ms);
 create index idx_scrape_tasks_platform on scrape_tasks (platform_id);
 create index idx_scrape_tasks_run on scrape_tasks (run_id);
+create index idx_scrape_tasks_schedule on scrape_tasks (schedule_id, created_ts_ms desc) where schedule_id is not null;
+create unique index uq_scrape_tasks_schedule_day_platform
+  on scrape_tasks (schedule_id, schedule_run_date, platform_id)
+  where schedule_id is not null and schedule_run_date is not null;

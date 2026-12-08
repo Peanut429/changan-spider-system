@@ -1,0 +1,437 @@
+import { randomUUID } from "node:crypto";
+import type { Pool, PoolClient } from "pg";
+import {
+  SCHEDULE_DEFAULT_TIME_ZONE,
+  computeNextRunAtMs,
+  computeScheduleWindow,
+  dateKeyInTimeZone,
+  isCadenceRunDate,
+  normalizeScheduleRule,
+  triggerMsOnDate,
+  type NormalizedScheduleRule,
+  type ScheduleCadenceConfig,
+  type ScheduleCadenceType,
+  type SchedulePlatformMode,
+  type ScheduleWindowConfig,
+  type ScheduleWindowMode,
+} from "./schedule-calc.ts";
+
+export type MaterializeScheduleResult = {
+  scheduleId: string;
+  scheduleName: string;
+  runDate: string | null;
+  createdTaskIds: string[];
+  skippedReason: string | null;
+  nextRunAtMs: number;
+};
+
+export type MaterializeBatchResult = {
+  processed: number;
+  createdTasks: number;
+  results: MaterializeScheduleResult[];
+  tableMissing?: boolean;
+};
+
+export type TriggerScheduleNowResult = {
+  scheduleId: string;
+  scheduleName: string;
+  runDate: string;
+  windowStart: string;
+  windowEnd: string;
+  taskIds: string[];
+};
+
+type ScheduleDbRow = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  category_id: string;
+  category_name: string | null;
+  platform_mode: SchedulePlatformMode;
+  platform_ids: unknown;
+  task_limit: number;
+  priority: number;
+  timezone: string;
+  cadence_type: ScheduleCadenceType;
+  cadence_config: ScheduleCadenceConfig;
+  window_mode: ScheduleWindowMode;
+  window_config: ScheduleWindowConfig;
+  next_run_at_ms: string | number | null;
+  last_triggered_at_ms: string | number | null;
+  last_run_date: string | null;
+  last_task_count: number;
+  last_error: string | null;
+};
+
+function parsePlatformIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.map((v) => String(v ?? "").trim()).filter(Boolean))];
+}
+
+function rowToRule(row: ScheduleDbRow): NormalizedScheduleRule {
+  return normalizeScheduleRule({
+    timezone: row.timezone || SCHEDULE_DEFAULT_TIME_ZONE,
+    cadenceType: row.cadence_type,
+    cadenceConfig: row.cadence_config,
+    windowMode: row.window_mode,
+    windowConfig: row.window_config,
+  });
+}
+
+async function resolveTargetPlatforms(
+  client: PoolClient,
+  categoryId: string,
+  platformMode: SchedulePlatformMode,
+  platformIds: string[],
+): Promise<Array<{ id: string; code: string; name: string }>> {
+  if (platformMode === "selected") {
+    if (!platformIds.length) return [];
+    const result = await client.query(
+      `select distinct p.id, p.code, p.name
+         from platforms p
+         join social_accounts a on a.platform_id = p.id and a.active = true
+         join account_category_members m on m.account_id = a.id and m.category_id = $1
+        where p.enabled = true
+          and p.id = any($2::text[])
+        order by p.code asc`,
+      [categoryId, platformIds],
+    );
+    return result.rows.map((r: any) => ({ id: r.id, code: r.code, name: r.name }));
+  }
+
+  const result = await client.query(
+    `select distinct p.id, p.code, p.name
+       from platforms p
+       join social_accounts a on a.platform_id = p.id and a.active = true
+       join account_category_members m on m.account_id = a.id and m.category_id = $1
+      where p.enabled = true
+      order by p.code asc`,
+    [categoryId],
+  );
+  return result.rows.map((r: any) => ({ id: r.id, code: r.code, name: r.name }));
+}
+
+async function insertTasksForSchedule(
+  client: PoolClient,
+  row: ScheduleDbRow,
+  rule: NormalizedScheduleRule,
+  runDate: string,
+  nowMs: number,
+  triggerMode: "auto" | "manual",
+): Promise<{ taskIds: string[]; windowStart: string; windowEnd: string; error: string | null }> {
+  const window = computeScheduleWindow(runDate, rule.windowMode, rule.windowConfig, rule.timezone);
+  if (!window) {
+    return {
+      taskIds: [],
+      windowStart: "",
+      windowEnd: "",
+      error: `抓取起始日期晚于 ${runDate} 前一天，跳过本次执行`,
+    };
+  }
+
+  const configuredPlatformIds = parsePlatformIds(row.platform_ids);
+  const targetPlatforms = await resolveTargetPlatforms(
+    client,
+    row.category_id,
+    row.platform_mode,
+    configuredPlatformIds,
+  );
+  if (!targetPlatforms.length) {
+    const label = row.category_name || row.category_id;
+    return {
+      taskIds: [],
+      windowStart: window.windowStart,
+      windowEnd: window.windowEnd,
+      error: row.platform_mode === "selected"
+        ? `账号类型「${label}」在所选平台下没有启用中的账号`
+        : `账号类型「${label}」下没有启用中的账号`,
+    };
+  }
+
+  const params = {
+    since: window.windowStart,
+    until: window.windowEnd,
+    limit: Number(row.task_limit || 0),
+    timezone: rule.timezone,
+    windowStartTsMs: window.windowStartTsMs,
+    windowEndTsMs: window.windowEndTsMs,
+    scheduleId: row.id,
+    scheduleName: row.name,
+    scheduleTrigger: triggerMode,
+  };
+  const paramsJson = JSON.stringify(params);
+  const priority = Number(row.priority ?? 100);
+  const scheduleRunDate = triggerMode === "auto" ? runDate : null;
+  const taskIds: string[] = [];
+
+  for (const platform of targetPlatforms) {
+    const id = `task-${randomUUID()}`;
+    const inserted = triggerMode === "auto"
+      ? await client.query(
+          `insert into scrape_tasks(
+             id, platform_id, category_id, account_type, schedule_id, schedule_run_date,
+             params, priority, status, scheduled_at_ms, lease_owner, lease_until_ms,
+             attempts, run_id, last_error, created_ts_ms, updated_ts_ms
+           ) values (
+             $1, $2, $3, null, $4, $5,
+             $6::jsonb, $7, 'pending', $8, null, null,
+             0, null, null, $8, $8
+           )
+           on conflict (schedule_id, schedule_run_date, platform_id)
+             where schedule_id is not null and schedule_run_date is not null
+           do nothing
+           returning id`,
+          [id, platform.id, row.category_id, row.id, scheduleRunDate, paramsJson, priority, nowMs],
+        )
+      : await client.query(
+          `insert into scrape_tasks(
+             id, platform_id, category_id, account_type, schedule_id, schedule_run_date,
+             params, priority, status, scheduled_at_ms, lease_owner, lease_until_ms,
+             attempts, run_id, last_error, created_ts_ms, updated_ts_ms
+           ) values (
+             $1, $2, $3, null, $4, null,
+             $5::jsonb, $6, 'pending', $7, null, null,
+             0, null, null, $7, $7
+           )
+           returning id`,
+          [id, platform.id, row.category_id, row.id, paramsJson, priority, nowMs],
+        );
+    if (inserted.rows.length) {
+      taskIds.push(inserted.rows[0].id);
+    }
+  }
+
+  return {
+    taskIds,
+    windowStart: window.windowStart,
+    windowEnd: window.windowEnd,
+    error: null,
+  };
+}
+
+async function processOneDueSchedule(pool: Pool, nowMs: number): Promise<MaterializeScheduleResult | null> {
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const selected = await client.query(
+      `select s.*, c.name as category_name
+         from task_schedules s
+         left join account_categories c on c.id = s.category_id
+        where s.enabled = true
+          and s.next_run_at_ms is not null
+          and s.next_run_at_ms <= $1
+        order by s.next_run_at_ms asc, s.created_ts_ms asc
+        for update of s skip locked
+        limit 1`,
+      [nowMs],
+    );
+    if (!selected.rows.length) {
+      await client.query("commit");
+      return null;
+    }
+
+    const row = selected.rows[0] as ScheduleDbRow;
+    const rule = rowToRule(row);
+    const dueMs = Number(row.next_run_at_ms);
+    const dueDate = dateKeyInTimeZone(dueMs, rule.timezone);
+    const todayDate = dateKeyInTimeZone(nowMs, rule.timezone);
+
+    // Decide which business day (if any) to materialize right now:
+    // - Same day as scheduled (on-time or minor delay): run for todayDate unless already ran today.
+    // - Past day (after multi-day downtime): never backfill old missed days; only run todayDate
+    //   if today itself is a matching cadence day, its trigger time has passed, and it hasn't run yet.
+    let runDateToExecute: string | null = null;
+    let skippedReason: string | null = null;
+
+    if (dueDate === todayDate) {
+      if (row.last_run_date === todayDate) {
+        skippedReason = `${todayDate} 已触发过，跳过重复生成`;
+      } else {
+        runDateToExecute = todayDate;
+      }
+    } else if (dueDate < todayDate) {
+      const todayIsScheduled = isCadenceRunDate(rule, todayDate);
+      const todayTriggerPassed = todayIsScheduled
+        && triggerMsOnDate(todayDate, rule.cadenceConfig.time, rule.timezone) <= nowMs;
+      if (todayTriggerPassed && row.last_run_date !== todayDate) {
+        runDateToExecute = todayDate;
+      } else {
+        skippedReason = `已跳过过期排期 ${dueDate}（不回补历史）`;
+      }
+    } else {
+      // dueDate > todayDate should not happen when dueMs <= nowMs, guard anyway.
+      skippedReason = `排期日期 ${dueDate} 未到`;
+    }
+
+    if (!runDateToExecute) {
+      const nextRunAtMs = computeNextRunAtMs(rule, nowMs, { excludeDate: row.last_run_date || undefined });
+      await client.query(
+        `update task_schedules
+            set next_run_at_ms = $2,
+                updated_ts_ms = $3
+          where id = $1`,
+        [row.id, nextRunAtMs, nowMs],
+      );
+      await client.query("commit");
+      return {
+        scheduleId: row.id,
+        scheduleName: row.name,
+        runDate: null,
+        createdTaskIds: [],
+        skippedReason,
+        nextRunAtMs,
+      };
+    }
+
+    const outcome = await insertTasksForSchedule(client, row, rule, runDateToExecute, nowMs, "auto");
+    const nextRunAtMs = computeNextRunAtMs(rule, nowMs, { excludeDate: runDateToExecute });
+
+    if (outcome.error) {
+      await client.query(
+        `update task_schedules
+            set next_run_at_ms = $2,
+                last_triggered_at_ms = $3,
+                last_run_date = $4,
+                last_task_count = 0,
+                last_error = $5,
+                updated_ts_ms = $3
+          where id = $1`,
+        [row.id, nextRunAtMs, nowMs, runDateToExecute, outcome.error],
+      );
+      await client.query("commit");
+      return {
+        scheduleId: row.id,
+        scheduleName: row.name,
+        runDate: runDateToExecute,
+        createdTaskIds: [],
+        skippedReason: outcome.error,
+        nextRunAtMs,
+      };
+    }
+
+    await client.query(
+      `update task_schedules
+          set next_run_at_ms = $2,
+              last_triggered_at_ms = $3,
+              last_run_date = $4,
+              last_task_count = $5,
+              last_error = null,
+              updated_ts_ms = $3
+        where id = $1`,
+      [row.id, nextRunAtMs, nowMs, runDateToExecute, outcome.taskIds.length],
+    );
+    await client.query("commit");
+    return {
+      scheduleId: row.id,
+      scheduleName: row.name,
+      runDate: runDateToExecute,
+      createdTaskIds: outcome.taskIds,
+      skippedReason: null,
+      nextRunAtMs,
+    };
+  } catch (error) {
+    await client.query("rollback").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Check all enabled schedules whose `next_run_at_ms <= nowMs` and materialize
+ * their current-day `scrape_tasks`. Safe to invoke concurrently from both Web
+ * and Crawler Worker (protected by row lock + unique partial index).
+ */
+export async function materializeDueSchedules(
+  pool: Pool,
+  options: { nowMs?: number; limit?: number } = {},
+): Promise<MaterializeBatchResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const limit = Math.max(1, options.limit ?? 20);
+  const results: MaterializeScheduleResult[] = [];
+  let createdTasks = 0;
+
+  for (let i = 0; i < limit; i++) {
+    try {
+      const result = await processOneDueSchedule(pool, nowMs);
+      if (!result) break;
+      results.push(result);
+      createdTasks += result.createdTaskIds.length;
+    } catch (error: any) {
+      if (error?.code === "42P01") {
+        // task_schedules table not migrated yet; do not crash worker or web server.
+        return { processed: results.length, createdTasks, results, tableMissing: true };
+      }
+      throw error;
+    }
+  }
+
+  return {
+    processed: results.length,
+    createdTasks,
+    results,
+  };
+}
+
+/**
+ * Manually trigger a schedule once right now using today's date in the schedule's
+ * timezone. Does not modify `next_run_at_ms` or `last_run_date`, so the regular
+ * cadence continues uninterrupted.
+ */
+export async function triggerScheduleNow(
+  pool: Pool,
+  scheduleId: string,
+  options: { nowMs?: number } = {},
+): Promise<TriggerScheduleNowResult | null> {
+  const nowMs = options.nowMs ?? Date.now();
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const selected = await client.query(
+      `select s.*, c.name as category_name
+         from task_schedules s
+         left join account_categories c on c.id = s.category_id
+        where s.id = $1
+        for update of s`,
+      [scheduleId],
+    );
+    if (!selected.rows.length) {
+      await client.query("commit");
+      return null;
+    }
+
+    const row = selected.rows[0] as ScheduleDbRow;
+    const rule = rowToRule(row);
+    const runDate = dateKeyInTimeZone(nowMs, rule.timezone);
+    const outcome = await insertTasksForSchedule(client, row, rule, runDate, nowMs, "manual");
+    if (outcome.error) {
+      await client.query("rollback");
+      throw new Error(outcome.error);
+    }
+
+    await client.query(
+      `update task_schedules
+          set last_triggered_at_ms = $2,
+              last_task_count = $3,
+              last_error = null,
+              updated_ts_ms = $2
+        where id = $1`,
+      [row.id, nowMs, outcome.taskIds.length],
+    );
+    await client.query("commit");
+
+    return {
+      scheduleId: row.id,
+      scheduleName: row.name,
+      runDate,
+      windowStart: outcome.windowStart,
+      windowEnd: outcome.windowEnd,
+      taskIds: outcome.taskIds,
+    };
+  } catch (error) {
+    await client.query("rollback").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}

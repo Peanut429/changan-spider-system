@@ -1,13 +1,13 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
-import { CalendarClock, CalendarDays, CircleX, History, ListTodo, LoaderCircle, Pause, Pencil, Play, Plus, RefreshCw, Trash2, UsersRound } from 'lucide-react'
+import { CalendarClock, CalendarDays, CircleX, History, ListTodo, LoaderCircle, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Trash2, UsersRound } from 'lucide-react'
 import { motion, useReducedMotion } from 'motion/react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { format } from 'date-fns'
 import { zhCN } from 'date-fns/locale'
 
-import { cancelTask, deleteTask, getAccountTypes, getPlatforms, getTasks, pauseTask, resumeTask } from '@/lib/api'
+import { cancelTask, deleteTask, getAccountTypes, getPlatforms, getSchedules, getTasks, pauseTask, resumeTask } from '@/lib/api'
 import type { Task, TaskRerun } from '@/lib/types'
 import { dateFromKey, dateKeyFromDate, formatClock, formatDateTime, formatNumber, formatWindow, todayKey } from '@/lib/format'
 import StarBorder from '@/components/StarBorder/StarBorder'
@@ -559,6 +559,22 @@ function PlatformCell({ task }: { task: Task }) {
   return <PlatformMark code={task.platformCode} name={task.platformName} />
 }
 
+function AccountTypeCell({ task }: { task: Task }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span>{task.accountType || '—'}</span>
+      {task.scheduleId ? (
+        <span
+          className="cx-tag"
+          title={task.scheduleName ? `来自周期计划：${task.scheduleName}` : '由周期计划自动创建'}
+        >
+          周期
+        </span>
+      ) : null}
+    </span>
+  )
+}
+
 function GroupHeaderRow({
   group,
   groupBy,
@@ -647,7 +663,7 @@ function PendingTable({
                 transition={{ ...ROW_IN, delay: Math.min(index * ROW_STAGGER, 0.2) }}
               >
                 <td data-block="true"><PlatformCell task={task} /></td>
-                <td data-label="账号类型">{task.accountType || '—'}</td>
+                <td data-label="账号类型"><AccountTypeCell task={task} /></td>
                 <td data-label="周期"><span className="cx-window">{taskWindow(task)}</span></td>
                 <td data-label="计划执行"><span className="cx-window">{formatDateTime(task.scheduledAt)}</span></td>
                 <td data-label="运行"><RunCell task={task} /></td>
@@ -743,7 +759,7 @@ function ExecutedTable({
                 transition={{ ...ROW_IN, delay: Math.min(index * ROW_STAGGER, 0.2) }}
               >
                 <td data-block="true"><PlatformCell task={task} /></td>
-                <td data-label="账号类型">{task.accountType || '—'}</td>
+                <td data-label="账号类型"><AccountTypeCell task={task} /></td>
                 <td data-label="周期"><span className="cx-window">{taskWindow(task)}</span></td>
                 <td data-label="账号覆盖" className="cx-num">
                   <Coverage
@@ -815,6 +831,11 @@ function TasksPage() {
   })
   const platformsQuery = useQuery({ queryKey: ['platforms'], queryFn: getPlatforms })
   const accountTypesQuery = useQuery({ queryKey: ['account-types'], queryFn: getAccountTypes })
+  const schedulesQuery = useQuery({ queryKey: ['schedules'], queryFn: getSchedules })
+  const enabledScheduleCount = useMemo(
+    () => (schedulesQuery.data?.schedules ?? []).filter((item) => item.enabled).length,
+    [schedulesQuery.data],
+  )
   const selectedDate = useMemo(() => dateFromKey(date), [date])
   // The list can sit on a cached ?date= from an old link; the create dialog
   // must not inherit it, so today is computed here and passed down explicitly.
@@ -990,6 +1011,17 @@ function TasksPage() {
         </div>
         <Button variant="outline" size="icon" aria-label="刷新" onClick={refresh}>
           <RefreshCw className={query.isFetching ? 'size-4 animate-spin' : 'size-4 transition-transform duration-300 group-hover/button:rotate-90'} />
+        </Button>
+        <Button variant="outline" asChild className="gap-1.5">
+          <Link to="/tasks/schedules">
+            <Repeat className="size-3.5" />
+            <span>周期计划</span>
+            {enabledScheduleCount > 0 ? (
+              <span className="rounded bg-primary/12 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-primary">
+                {enabledScheduleCount}
+              </span>
+            ) : null}
+          </Link>
         </Button>
         <StarBorder
           as="button"

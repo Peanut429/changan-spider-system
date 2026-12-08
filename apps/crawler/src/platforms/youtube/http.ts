@@ -80,8 +80,9 @@ export type YouTubeHttpVideoDetail = {
 export const YOUTUBE_MAX_LIST_PAGES = 40;
 
 const SUBSCRIBER_PATTERNS = [
-  /[\d.,]+\s*[KMBkmb万千亿]?\s*(?:位)?订阅者/i,
-  /[\d.,]+\s*[KMBkmb万千亿]?\s*subscribers?/i,
+  // 无障碍标签里是完整文案，例如 "39 thousand subscribers" / "3.9万位订阅者"，所以要放开英文数量词。
+  /[\d.,]+\s*(?:thousand|million|billion)?\s*[KMBkmb万千亿]?\s*(?:位)?订阅者/i,
+  /[\d.,]+\s*(?:thousand|million|billion)?\s*[KMBkmb万千亿]?\s*subscribers?/i,
 ];
 
 const VIDEO_COUNT_PATTERNS = [
@@ -322,13 +323,18 @@ async function waitForInnertubeConfig(page: any, timeoutMs: number): Promise<boo
   }, null, { timeout: timeoutMs }).then(() => true).catch(() => false);
 }
 
-function parseChannelSnapshot(raw: any): YouTubeHttpChannel {
+export function parseChannelSnapshot(raw: any): YouTubeHttpChannel {
   const metadataParts = Array.isArray(raw?.metadataParts) ? raw.metadataParts : [];
   const joined = metadataParts.join(" • ");
+  // 频道头改版后，订阅数/视频数的文案变成了内联图标，可见文本只剩数字（如 "3.7万312"），
+  // 完整文案只留在 accessibilityLabel 里（"3.7万位订阅者、312 个视频"），所以粉丝数再兜一次标签。
+  const labels = Array.isArray(raw?.metricLabels) ? raw.metricLabels.join(" • ") : "";
   return {
     displayName: String(raw?.displayName || ""),
     channelId: String(raw?.channelId || ""),
-    followersText: matchMetric(joined, SUBSCRIBER_PATTERNS) || matchMetric(raw?.legacySubscribers, SUBSCRIBER_PATTERNS),
+    followersText: matchMetric(joined, SUBSCRIBER_PATTERNS)
+      || matchMetric(labels, SUBSCRIBER_PATTERNS)
+      || matchMetric(raw?.legacySubscribers, SUBSCRIBER_PATTERNS),
     postsText: matchMetric(joined, VIDEO_COUNT_PATTERNS) || String(raw?.legacyVideos || "").trim(),
     canonicalUrl: String(raw?.canonicalUrl || ""),
     pageTitle: String(raw?.pageTitle || ""),
@@ -392,11 +398,13 @@ export async function createYouTubeHttpSession(
       const pageHeader = idata?.header?.pageHeaderRenderer || {};
       const headerRows = pageHeader?.content?.pageHeaderViewModel?.metadata?.contentMetadataViewModel?.metadataRows || [];
       const metadataParts: string[] = [];
+      const metricLabels: string[] = [];
       for (const row of headerRows) {
         for (const part of row?.metadataParts || []) {
           const text = part?.text?.content;
           if (text) metadataParts.push(String(text));
           else if (part?.accessibilityLabel) metadataParts.push(String(part.accessibilityLabel));
+          if (part?.accessibilityLabel) metricLabels.push(String(part.accessibilityLabel));
         }
       }
 
@@ -417,6 +425,7 @@ export async function createYouTubeHttpSession(
           displayName: pick(pageHeader?.pageTitle) || pick(channelMetadata.title) || pick(legacy?.title) || document.title.replace(/ - YouTube$/, ""),
           channelId: String(channelMetadata.externalId || legacy?.channelId || ""),
           metadataParts,
+          metricLabels,
           legacySubscribers: pick(legacy?.subscriberCountText),
           legacyVideos: pick(legacy?.videosCountText),
           canonicalUrl: location.href,

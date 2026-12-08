@@ -16,6 +16,10 @@ import type {
   CommentJob,
   CommentJobListResponse,
   CreateCommentJobInput,
+  ScheduleInput,
+  ScheduleListResponse,
+  TaskSchedule,
+  TriggerScheduleResponse,
 } from './types'
 
 // 部署在子路径时（BASE_PATH=/changan-data），接口也要带前缀
@@ -242,5 +246,42 @@ export function getCommentJobFailedPosts(id: string) {
 export function retryCommentJob(id: string) {
   return request<{ job: CommentJob }>(`/api/comment-jobs/${encodeURIComponent(id)}/retry-failed`, {
     method: 'POST',
+  })
+}
+
+export function getSchedules() {
+  return request<ScheduleListResponse>('/api/schedules')
+}
+
+export function createSchedule(input: ScheduleInput) {
+  return request<{ schedule: TaskSchedule }>('/api/schedules', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export function updateSchedule(id: string, input: ScheduleInput) {
+  return request<{ schedule: TaskSchedule }>(`/api/schedules/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  })
+}
+
+export function setScheduleEnabled(id: string, enabled: boolean) {
+  return request<{ schedule: TaskSchedule }>(`/api/schedules/${encodeURIComponent(id)}/enabled`, {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled }),
+  })
+}
+
+export function triggerSchedule(id: string) {
+  return request<TriggerScheduleResponse>(`/api/schedules/${encodeURIComponent(id)}/trigger`, {
+    method: 'POST',
+  })
+}
+
+export function deleteSchedule(id: string) {
+  return request<{ ok: boolean; id: string }>(`/api/schedules/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
   })
 }

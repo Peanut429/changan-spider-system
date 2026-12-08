@@ -6,7 +6,9 @@
   "exports": {
     ".": "./src/index.ts",
     "./schema": "./src/schema.ts",
-    "./factory": "./src/factory.ts"
+    "./factory": "./src/factory.ts",
+    "./schedule-calc": "./src/schedule-calc.ts",
+    "./schedules": "./src/schedules.ts"
   },
   "dependencies": {
     "drizzle-orm": "0.45.2",

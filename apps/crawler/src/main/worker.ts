@@ -1,6 +1,7 @@
 import { loadEnvFile, requiredEnv } from "../config/env.ts";
 import { numberArg, parseArgs } from "../config/args.ts";
 import { getPlatformDefinition } from "../config/platforms.ts";
+import { materializeDueSchedules } from "@changan/db/schedules";
 import { openDatabase } from "../db/factory.ts";
 import { loadPlatformAccounts } from "../core/accounts.ts";
 import { consoleLogger } from "../core/logger.ts";
@@ -195,8 +196,28 @@ async function main(): Promise<void> {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
 
+  let scheduleTableWarned = false;
   try {
     while (!stopped) {
+      try {
+        const batch = await materializeDueSchedules(handle.pool);
+        if (batch.tableMissing) {
+          if (!scheduleTableWarned) {
+            scheduleTableWarned = true;
+            console.warn("[worker] 未找到 task_schedules 表，跳过周期计划扫描（如需启用请执行 task-schedules-upgrade.sql）");
+          }
+        } else if (batch.processed > 0) {
+          for (const item of batch.results) {
+            if (item.createdTaskIds.length > 0) {
+              console.log(`[worker] 周期计划「${item.scheduleName}」触发（${item.runDate}），生成 ${item.createdTaskIds.length} 个任务`);
+            } else if (item.skippedReason) {
+              console.warn(`[worker] 周期计划「${item.scheduleName}」跳过：${item.skippedReason}`);
+            }
+          }
+        }
+      } catch (error: any) {
+        console.error(`[worker] 扫描周期计划失败：${error?.message || String(error)}`);
+      }
       const task = await claimNextTask(handle, workerId, Date.now(), 6 * 60 * 60 * 1000);
       if (!task) {
         if (once) break;

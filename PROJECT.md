@@ -2,6 +2,12 @@
 
 ## 当前进度
 
+- 2026-12-07 YouTube 粉丝数恢复（`apps/crawler/src/platforms/youtube/http.ts`）：
+  - 起因：YouTube 从 12-04 起灰度把频道头的「订阅者/视频」文案换成内联图标，可见文本只剩数字（`"3.7万312"`），完整文案只留在 `accessibilityLabel`（`"3.7万位订阅者、312 个视频"`）。代码只读 `part.text.content`，正则要求出现 subscribers/videos 字样 → `followersText` 恒为空且不报错。
+  - 改法：快照里额外透传 `accessibilityLabel` 到 `metricLabels`，`followersText` 再按标签兜一次；`SUBSCRIBER_PATTERNS` 放开 `thousand/million/billion`（英文标签是 "39 thousand subscribers"）。**只动粉丝获取，`postsText` 逻辑未改。**
+  - 导出 `parseChannelSnapshot` 并补 4 条单测（旧版/新版/英文标签/无标签不误判）。
+- 2026-12-07 回填今天（`metric_day_key=20261207`）32 行 YouTube 粉丝数，`followers_count` 与 `raw_metric_json.followersText` 一起补；备份与回滚见 `.backfill/2026-12-07-youtube-followers/`（`metrics-before.csv` / `update.sql` / `rollback.sql`）。
+
 - 2026-11-27 `apps/web/src/components/excel-import-preview.tsx`：Excel 导入预览的异常行不再被截断。
   - 预览改为「前 50 行 + 全部异常行」（原来只渲染前 50 行，异常行超出行数就完全不可见）。
   - 新增「只看异常（N）」筛选；新增可折叠异常清单：Excel 行号 / 平台 / 原始账号 / 原因 / 链接，默认展开。
@@ -15,6 +21,9 @@
 
 ## 待办
 
+- 12-04 ~ 12-06 的 YouTube 粉丝数仍是空的，需要同法回填（重抓后 update）。
+- YouTube 视频数（`postsText` / `posts_count`）从 12-04 起也不对（裸数字或空），本次按要求没修。
+- 线上跑抓取的机器版本可能≠仓库 HEAD（今天的 `postsText` 裸数字用 HEAD 代码复现不出来），部署前先确认那台机器的 checkout。
 - `platformCode` 映射缺 `TicTok` 拼写（`中东非周报账号.xlsx` 里有 6 处），目前靠「从链接识别平台」兜底；链接列为空会误判「缺少平台」。
 - 系统只支持 YouTube/IG/X/FB/TikTok/LinkedIn，Snapchat 账号只能被跳过；要支持需在平台侧新增。
 - Facebook 分享短链（如 `facebook.com/share/15W8hriw5D`）无法自动还原成主页链接，只能人工换成标准主页。
@@ -23,6 +32,8 @@
 
 ## 踩过的坑
 
+- `error_code` 为空 != 抓到了指标：YouTube 那个 bug 是「成功但字段空」，排查要看 `raw_metric_json.followersText`，别只看错误码。
+- 频道头的数字可能被并进同一个 text（`"3.7万312"`），`parseLocalizedNumber` 会把视频数当后缀一起吞、算出看着像对的 37000。宁可返回空，也不要让裸文本进解析。
 - 预览原先只渲染前 50 行，异常计数也只统计这 50 行，所以「跳过 2 行」在界面上完全看不到是哪两行；统计口径必须用全量 `normalizedRows`。
 - 本机 3000 端口被别的项目（sungrow）占着，`pnpm dev:web` 会自动换到 3001；界面验证用 `.ui-review` 的 python playwright + `channel="chrome"`，默认 base 路径是 `/social-data/`。
 - `apps/web/.env` 直连阿里云生产库（`changan_social_data`），本机没有 Postgres、Docker 也没起，所以接口级验证只能用真实库 + 可回滚 SQL（事务里 `rollback`）或零副作用请求（提交已存在的账号 + 已存在的分组）；`pnpm dev:web` 起的临时实例要记得关。

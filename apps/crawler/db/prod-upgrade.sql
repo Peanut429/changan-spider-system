@@ -182,6 +182,85 @@ comment on column comment_jobs.updated_ts_ms is '最近更新时间（毫秒）�
 comment on index idx_comment_jobs_status is 'Web 页面按状态查询任务';
 comment on index idx_comment_jobs_created is 'Web 页面按创建时间倒序查询任务';
 
+-- 6. 周期任务计划（2026-12）--------------------------------------
+create table if not exists task_schedules (
+  id text primary key,
+  name text not null,
+  enabled boolean not null default true,
+  category_id text not null references account_categories(id),
+  platform_mode text not null default 'all_active',
+  platform_ids jsonb not null default '[]'::jsonb,
+  task_limit int not null default 0,
+  priority int not null default 100,
+  timezone text not null default 'Asia/Shanghai',
+  cadence_type text not null,
+  cadence_config jsonb not null default '{}'::jsonb,
+  window_mode text not null,
+  window_config jsonb not null default '{}'::jsonb,
+  next_run_at_ms bigint,
+  last_triggered_at_ms bigint,
+  last_run_date text,
+  last_task_count int not null default 0,
+  last_error text,
+  created_ts_ms bigint not null,
+  updated_ts_ms bigint not null,
+  constraint ck_task_schedules_platform_mode check (
+    platform_mode in ('all_active', 'selected')
+  ),
+  constraint ck_task_schedules_cadence_type check (
+    cadence_type in ('daily', 'weekly', 'monthly')
+  ),
+  constraint ck_task_schedules_window_mode check (
+    window_mode in ('fixed_start', 'rolling_days', 'previous_month')
+  ),
+  constraint ck_task_schedules_limit check (task_limit >= 0),
+  constraint ck_task_schedules_priority check (priority between 0 and 1000)
+);
+create index if not exists idx_task_schedules_due
+  on task_schedules (enabled, next_run_at_ms)
+  where enabled = true and next_run_at_ms is not null;
+create index if not exists idx_task_schedules_category
+  on task_schedules (category_id);
+
+alter table scrape_tasks
+  add column if not exists schedule_id text references task_schedules(id) on delete set null;
+alter table scrape_tasks
+  add column if not exists schedule_run_date text;
+create index if not exists idx_scrape_tasks_schedule
+  on scrape_tasks (schedule_id, created_ts_ms desc)
+  where schedule_id is not null;
+create unique index if not exists uq_scrape_tasks_schedule_day_platform
+  on scrape_tasks (schedule_id, schedule_run_date, platform_id)
+  where schedule_id is not null and schedule_run_date is not null;
+
+comment on table task_schedules is '周期抓取任务计划（到点动态生成 scrape_tasks）';
+comment on column task_schedules.id is '计划id';
+comment on column task_schedules.name is '计划名称';
+comment on column task_schedules.enabled is '是否启用；停用后不再生成新任务';
+comment on column task_schedules.category_id is '目标账号类型id（account_categories.id）';
+comment on column task_schedules.platform_mode is '平台策略：all_active（自动取该类型有启用账号的全部平台）/ selected（指定平台）';
+comment on column task_schedules.platform_ids is 'platform_mode=selected 时的平台id数组（platforms.id）';
+comment on column task_schedules.task_limit is '每个生成任务的内容上限，0 表示不限制';
+comment on column task_schedules.priority is '生成任务的优先级（0~1000，越小越优先）';
+comment on column task_schedules.timezone is '计划和抓取窗口使用的时区，默认 Asia/Shanghai';
+comment on column task_schedules.cadence_type is '触发频率：daily / weekly / monthly';
+comment on column task_schedules.cadence_config is '频率参数 JSON：time（HH:mm）、weekdays（1~7数组）、monthDays（1~31数组）';
+comment on column task_schedules.window_mode is '抓取窗口模式：fixed_start（固定起始日至昨天）/ rolling_days（近N天至昨天）/ previous_month（上一自然月）';
+comment on column task_schedules.window_config is '窗口参数 JSON：startDate（YYYY-MM-DD）或 days（正整数）';
+comment on column task_schedules.next_run_at_ms is '下一次预计触发时间戳（UTC毫秒）';
+comment on column task_schedules.last_triggered_at_ms is '最近一次触发生成任务的时间戳（UTC毫秒）';
+comment on column task_schedules.last_run_date is '最近一次自动触发的业务日（YYYY-MM-DD）';
+comment on column task_schedules.last_task_count is '最近一次触发生成的任务数';
+comment on column task_schedules.last_error is '最近一次触发异常信息（如该类型下无可用账号）';
+comment on column task_schedules.created_ts_ms is '创建时间（毫秒）';
+comment on column task_schedules.updated_ts_ms is '更新时间（毫秒）';
+comment on index idx_task_schedules_due is '调度器查询已到点的启用计划';
+comment on index idx_task_schedules_category is '按账号分类查询周期计划';
+comment on column scrape_tasks.schedule_id is '生成该任务的周期计划id（task_schedules.id）；手动任务为空';
+comment on column scrape_tasks.schedule_run_date is '周期计划自动触发的业务日（YYYY-MM-DD），用于同日同平台幂等去重';
+comment on index idx_scrape_tasks_schedule is '按周期计划查询已生成的任务';
+comment on index uq_scrape_tasks_schedule_day_platform is '同一周期计划在同一业务日、同一平台只生成一条自动任务';
+
 commit;
 
 -- ============================================================

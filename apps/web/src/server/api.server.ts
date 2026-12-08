@@ -6,6 +6,15 @@ import {
   listFailedCommentPosts,
   retryFailedCommentJob,
 } from "./comment-jobs.server.ts";
+import {
+  createSchedule,
+  deleteSchedule,
+  listSchedules,
+  setScheduleEnabled,
+  triggerSchedule,
+  updateSchedule,
+} from "./schedules.server.ts";
+import { ensureScheduleTicker, runScheduleTick } from "./schedule-ticker.server.ts";
 import { prefixedId, endOfDayInTimeZone, scrapeWindowStartTsMs, dayKeyInTimeZone } from "@changan/shared";
 
 const TIME_ZONE = process.env.SCRAPE_TIMEZONE || "Asia/Shanghai";
@@ -99,6 +108,9 @@ function taskRow(row: any): Json {
     params: row.params || {},
     parentTaskId: row.params?.parentTaskId || null,
     taskKind: row.params?.taskKind || null,
+    scheduleId: row.params?.scheduleId || null,
+    scheduleName: row.params?.scheduleName || null,
+    scheduleTrigger: row.params?.scheduleTrigger || null,
     priority: Number(row.priority),
     status: row.task_status,
     scheduledAt: iso(row.scheduled_at_ms),
@@ -1585,6 +1597,7 @@ async function saveAccount(
 export async function handleApiRequest(request: Request): Promise<Response> {
   try {
     const handle = getDb();
+    ensureScheduleTicker(handle.pool);
     const url = new URL(request.url);
     const method = request.method;
     const path = url.pathname;
@@ -1595,7 +1608,41 @@ export async function handleApiRequest(request: Request): Promise<Response> {
     if (method === "GET" && path === "/api/tasks") {
       const date = text(url.searchParams.get("date"));
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return fail(400, "date 必须是 YYYY-MM-DD");
+      await runScheduleTick(handle.pool);
       return json(200, await listTasks(handle.pool, date));
+    }
+    if (method === "GET" && path === "/api/schedules") {
+      await runScheduleTick(handle.pool);
+      return json(200, await listSchedules(handle.pool));
+    }
+    if (method === "POST" && path === "/api/schedules") {
+      const body = await readJson(request);
+      return json(201, { schedule: await createSchedule(handle.pool, body) });
+    }
+    const scheduleEnabledMatch = path.match(/^\/api\/schedules\/([^/]+)\/enabled$/);
+    if (method === "PATCH" && scheduleEnabledMatch) {
+      const body = await readJson(request);
+      const schedule = await setScheduleEnabled(
+        handle.pool,
+        decodeURIComponent(scheduleEnabledMatch[1]),
+        bool(body.enabled, true),
+      );
+      return schedule ? json(200, { schedule }) : fail(404, "周期计划不存在");
+    }
+    const scheduleTriggerMatch = path.match(/^\/api\/schedules\/([^/]+)\/trigger$/);
+    if (method === "POST" && scheduleTriggerMatch) {
+      const triggered = await triggerSchedule(handle.pool, decodeURIComponent(scheduleTriggerMatch[1]));
+      return triggered ? json(201, triggered) : fail(404, "周期计划不存在");
+    }
+    const scheduleMatch = path.match(/^\/api\/schedules\/([^/]+)$/);
+    if (method === "PUT" && scheduleMatch) {
+      const body = await readJson(request);
+      const schedule = await updateSchedule(handle.pool, decodeURIComponent(scheduleMatch[1]), body);
+      return schedule ? json(200, { schedule }) : fail(404, "周期计划不存在");
+    }
+    if (method === "DELETE" && scheduleMatch) {
+      const deleted = await deleteSchedule(handle.pool, decodeURIComponent(scheduleMatch[1]));
+      return deleted ? json(200, { ok: true, id: decodeURIComponent(scheduleMatch[1]) }) : fail(404, "周期计划不存在");
     }
     const taskMatch = path.match(/^\/api\/tasks\/([^/]+)$/);
     if (method === "GET" && taskMatch) {

@@ -76,6 +76,10 @@ export type Task = {
   /** Set only on child tasks created by a rerun. */
   parentTaskId: string | null
   taskKind: string | null
+  /** Set when created from a recurring schedule. */
+  scheduleId?: string | null
+  scheduleName?: string | null
+  scheduleTrigger?: 'auto' | 'manual' | string | null
   priority: number
   status: 'pending' | 'paused' | 'running' | 'success' | 'failed' | 'cancelled' | string
   scheduledAt: string | null
@@ -480,4 +484,79 @@ export type CreateCommentJobInput = {
   maxRepliesPerComment: number
   maxPostsPerAccount?: number
   includeZeroComments?: boolean
+}
+
+export type ScheduleCadenceType = 'daily' | 'weekly' | 'monthly'
+export type ScheduleWindowMode = 'fixed_start' | 'rolling_days' | 'previous_month'
+export type SchedulePlatformMode = 'all_active' | 'selected'
+
+export type ScheduleCadenceConfig = {
+  time: string
+  weekdays?: number[]
+  monthDays?: number[]
+}
+
+export type ScheduleWindowConfig = {
+  startDate?: string
+  days?: number
+}
+
+export type TaskSchedule = {
+  id: string
+  name: string
+  enabled: boolean
+  categoryId: string
+  accountType: string
+  platformMode: SchedulePlatformMode
+  platformIds: string[]
+  taskLimit: number
+  priority: number
+  timezone: string
+  cadenceType: ScheduleCadenceType
+  cadenceConfig: ScheduleCadenceConfig
+  windowMode: ScheduleWindowMode
+  windowConfig: ScheduleWindowConfig
+  nextRunAt: string | null
+  nextRunDate: string | null
+  nextWindowStart: string | null
+  nextWindowEnd: string | null
+  lastTriggeredAt: string | null
+  lastRunDate: string | null
+  lastTaskCount: number
+  lastError: string | null
+  activePlatformCount: number
+  activeAccountCount: number
+  createdAt: string | null
+  updatedAt: string | null
+}
+
+export type ScheduleListResponse = {
+  schedules: TaskSchedule[]
+  migrationRequired?: boolean
+}
+
+export type ScheduleInput = {
+  name?: string
+  enabled?: boolean
+  accountType: string
+  platformMode: SchedulePlatformMode
+  platformIds: string[]
+  taskLimit: number
+  priority: number
+  cadenceType: ScheduleCadenceType
+  cadenceConfig: ScheduleCadenceConfig
+  windowMode: ScheduleWindowMode
+  windowConfig: ScheduleWindowConfig
+}
+
+export type TriggerScheduleResponse = {
+  result: {
+    scheduleId: string
+    scheduleName: string
+    runDate: string
+    windowStart: string
+    windowEnd: string
+    taskIds: string[]
+  }
+  schedule: TaskSchedule
 }

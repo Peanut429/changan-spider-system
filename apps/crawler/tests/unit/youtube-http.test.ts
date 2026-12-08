@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   findCommentsToken,
+  parseChannelSnapshot,
   parseCommentsCount,
   parseYouTubeListContent,
   parseYouTubeVideoDetail,
   textOf,
 } from "../../src/platforms/youtube/http.ts";
+import { parseLocalizedNumber } from "../../src/platforms/youtube/parse.ts";
 import { normalizeExactPublishDate } from "../../src/platforms/youtube/parse.ts";
 
 test("parseYouTubeListContent handles lockup, videoRenderer and shorts lockups", () => {
@@ -428,4 +430,43 @@ test("assertPublishTime 对取不到发布时间的内容直接报错（不再�
   assert.throws(() => assertPublishTime(ctx("")), /取不到发布时间/);
   assert.throws(() => assertPublishTime(ctx("3 日前")), /取不到发布时间/);
   assert.throws(() => assertPublishTime(ctx(null)), /取不到发布时间/);
+});
+
+test("parseChannelSnapshot 旧版频道头：可见文本里直接带 subscribers/videos 文案", () => {
+  const channel = parseChannelSnapshot({
+    displayName: "BYD Global",
+    channelId: "UCHlKiZpRUfYpxgiNrFzpjbA",
+    metadataParts: ["@BYDGlobal", "38.9K subscribers", "253 videos"],
+    metricLabels: ["38.9K subscribers"],
+    canonicalUrl: "https://www.youtube.com/@BYDGlobal/videos",
+    pageTitle: "BYD Global - YouTube",
+  });
+  assert.equal(channel.followersText, "38.9K subscribers");
+  assert.equal(channel.postsText, "253 videos");
+});
+
+test("parseChannelSnapshot 新版频道头：文案变成内联图标，粉丝数要从 accessibilityLabel 兜回来", () => {
+  // 抓到的真实结构：可见文本只剩 "3.7万312"，完整文案在 accessibilityLabel。
+  const channel = parseChannelSnapshot({
+    displayName: "MG",
+    metadataParts: ["@MG-Motor-UK", "3.7万312"],
+    metricLabels: ["3.7万位订阅者、312 个视频"],
+  });
+  assert.equal(channel.followersText, "3.7万位订阅者");
+  assert.equal(parseLocalizedNumber(channel.followersText), 37000);
+  assert.equal(channel.postsText, "");
+});
+
+test("parseChannelSnapshot 英文无障碍标签：39 thousand subscribers 也能取到粉丝数", () => {
+  const channel = parseChannelSnapshot({
+    metadataParts: ["@BYDGlobal", "39K254"],
+    metricLabels: ["39 thousand subscribers, 254 videos"],
+  });
+  assert.equal(channel.followersText, "39 thousand subscribers");
+  assert.equal(parseLocalizedNumber(channel.followersText), 39000);
+});
+
+test("parseChannelSnapshot 没有标签时不会把 \"3.7万312\" 误当粉丝数", () => {
+  const channel = parseChannelSnapshot({ metadataParts: ["@MG", "3.7万312"] });
+  assert.equal(channel.followersText, "");
 });
