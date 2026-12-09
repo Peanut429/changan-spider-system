@@ -5,6 +5,8 @@ import { extractFacebookUfiTexts } from "./ufi.ts";
 import type { AccountContext, AccountScrapeResult, PlatformScraper } from "../types.ts";
 
 const STOP_AFTER_BEFORE_RANGE = 3;
+const STOP_AFTER_EMPTY_PAGES = 2;
+const DEFAULT_MAX_PAGES = 200;
 
 type FacebookArgs = {
   sinceTime: number | null;
@@ -14,7 +16,7 @@ type FacebookArgs = {
   maxContents: number;
 };
 
-function sleep(ms) {
+function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
@@ -323,53 +325,121 @@ async function fetchFeedPage(page, template, { userId, cursor, lsd, dtsg }) {
   return parseFeedResponse(text);
 }
 
-async function scrapeFacebookAccount(page, accountRow, template, args) {
-  const profile = await fetchProfilePage(page, accountRow.link);
+export type FacebookFeedPageResult = {
+  stories: any[];
+  pageInfo: { end_cursor?: string; has_next_page?: boolean } | null;
+};
+
+export async function collectFacebookFeedPages({
+  account,
+  args,
+  fetchPage,
+  sleepFn = sleep,
+  log = console.log,
+}: {
+  account: string;
+  args: FacebookArgs;
+  fetchPage: (cursor: string | null) => Promise<FacebookFeedPageResult>;
+  sleepFn?: (ms: number) => Promise<void>;
+  log?: (message: string) => void;
+}) {
   const rows = new Map();
-  let cursor = null;
+  const seenKeys = new Set<string>();
+  let cursor: string | null = null;
   let pageCount = 0;
   let consecutiveBefore = 0;
-  let seenInside = false;
-  let lastPageInfo = null;
+  let emptyPages = 0;
+  let lastPageInfo: { end_cursor?: string; has_next_page?: boolean } | null = null;
+  let stopReason = "";
+  const maxPages = args.limitPages > 0 ? args.limitPages : DEFAULT_MAX_PAGES;
 
   while (true) {
-    if (args.limitPages && pageCount >= args.limitPages) break;
-    const { stories, pageInfo } = await fetchFeedPage(page, template, {
-      userId: profile.userId,
-      cursor,
-      lsd: profile.lsd,
-      dtsg: profile.dtsg,
-    });
+    if (pageCount >= maxPages) {
+      stopReason = `达到最大翻页上限 ${maxPages}`;
+      break;
+    }
+    const { stories, pageInfo } = await fetchPage(cursor);
     lastPageInfo = pageInfo;
     pageCount += 1;
 
+    let pageFresh = 0;
     for (const story of stories) {
-      const row = extractStoryRow(story, accountRow.account);
+      const row = extractStoryRow(story, account);
       if (!row) continue;
+      const key = row.postId || row.url;
+      const isDuplicate = seenKeys.has(key);
+      seenKeys.add(key);
+      if (!isDuplicate) pageFresh += 1;
+
       const position = dateRangePosition(row.publishTime, args);
       if (position === "inside") {
-        seenInside = true;
         consecutiveBefore = 0;
-        const key = row.postId || row.url;
         const existing = rows.get(key);
         rows.set(key, existing ? mergeStoryRow(existing, row) : row);
-      } else if (position === "before" && seenInside) {
+      } else if (position === "after") {
+        consecutiveBefore = 0;
+      } else if (position === "before" && !row.isPinned && !isDuplicate) {
         consecutiveBefore += 1;
       }
     }
 
-    if (args.maxContents && rows.size >= args.maxContents) break;
-    if (seenInside && consecutiveBefore >= STOP_AFTER_BEFORE_RANGE) break;
-    if (!pageInfo?.end_cursor || pageInfo.has_next_page === false) break;
+    if (stories.length === 0 || pageFresh === 0) {
+      emptyPages += 1;
+    } else {
+      emptyPages = 0;
+    }
+
+    log(`[http] ${account} 第 ${pageCount} 页：本页 ${stories.length} 条（新增 ${pageFresh} 条），窗口内累计 ${rows.size} 条，连续早于窗口 ${consecutiveBefore} 条`);
+
+    if (args.maxContents && rows.size >= args.maxContents) {
+      stopReason = `达到内容上限 ${args.maxContents}`;
+      break;
+    }
+    // 不依赖 seenInside：窗口内 0 帖的账号在连续遇到早于 sinceTime 的帖子时也要立即停止，
+    // 否则会把整个主页历史翻到底。
+    if (args.sinceTime != null && consecutiveBefore >= STOP_AFTER_BEFORE_RANGE) {
+      stopReason = `连续 ${consecutiveBefore} 条早于窗口起点`;
+      break;
+    }
+    if (emptyPages >= STOP_AFTER_EMPTY_PAGES) {
+      stopReason = `连续 ${emptyPages} 页无新帖子`;
+      break;
+    }
+    if (!pageInfo?.end_cursor || pageInfo.has_next_page === false || pageInfo.end_cursor === cursor) {
+      stopReason = "已到最后一页";
+      break;
+    }
     cursor = pageInfo.end_cursor;
-    await sleep(600 + Math.floor(Math.random() * 400));
+    await sleepFn(600 + Math.floor(Math.random() * 400));
   }
 
   return {
-    profile,
     rows: [...rows.values()],
     pages: pageCount,
     hasNext: Boolean(lastPageInfo?.has_next_page),
+    stopReason,
+  };
+}
+
+async function scrapeFacebookAccount(page, accountRow, template, args) {
+  const profile = await fetchProfilePage(page, accountRow.link);
+  const feed = await collectFacebookFeedPages({
+    account: accountRow.account,
+    args,
+    fetchPage: (cursor) => fetchFeedPage(page, template, {
+      userId: profile.userId,
+      cursor,
+      lsd: profile.lsd,
+      dtsg: profile.dtsg,
+    }),
+  });
+
+  return {
+    profile,
+    rows: feed.rows,
+    pages: feed.pages,
+    hasNext: feed.hasNext,
+    stopReason: feed.stopReason,
   };
 }
 
@@ -391,11 +461,12 @@ export function createFacebookScraper(): PlatformScraper {
     async scrapeAccount(ctx: AccountContext): Promise<AccountScrapeResult> {
       if (!template) throw new Error("Facebook feed 请求模板未初始化");
       const source = ctx.account;
+      const maxPagesEnv = Number(process.env.FACEBOOK_MAX_PAGES || DEFAULT_MAX_PAGES);
       const args: FacebookArgs = {
         sinceTime: ctx.sinceTsMs,
         untilTime: ctx.untilTsMs,
         rangeTimeZone: process.env.SCRAPE_TIMEZONE || "Asia/Shanghai",
-        limitPages: 0,
+        limitPages: Number.isFinite(maxPagesEnv) && maxPagesEnv > 0 ? maxPagesEnv : DEFAULT_MAX_PAGES,
         maxContents: ctx.limit,
       };
 
@@ -412,7 +483,7 @@ export function createFacebookScraper(): PlatformScraper {
         scrapedAt: nowInDisplayTimeZone(),
         error: "",
       };
-      console.log(`[http] ${source.account}: pages=${result.pages} contents=${result.rows.length}`);
+      console.log(`[http] ${source.account}: pages=${result.pages} contents=${result.rows.length}${result.stopReason ? ` (${result.stopReason})` : ""}`);
       return { accountRow, contentRows: result.rows };
     },
   };

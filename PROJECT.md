@@ -2,6 +2,7 @@
 
 ## 当前进度
 
+- 2026-12-08 远程服务器还在跑旧代码，今天的任务（`metric_day_key=20261208`）粉丝数又是空的，已按同一套流程回填 18 行：`.backfill/2026-12-08-youtube-followers/`（`metrics-before.csv` / `update.sql` / `rollback.sql`）。
 - 2026-12-07 YouTube 粉丝数恢复（`apps/crawler/src/platforms/youtube/http.ts`）：
   - 起因：YouTube 从 12-04 起灰度把频道头的「订阅者/视频」文案换成内联图标，可见文本只剩数字（`"3.7万312"`），完整文案只留在 `accessibilityLabel`（`"3.7万位订阅者、312 个视频"`）。代码只读 `part.text.content`，正则要求出现 subscribers/videos 字样 → `followersText` 恒为空且不报错。
   - 改法：快照里额外透传 `accessibilityLabel` 到 `metricLabels`，`followersText` 再按标签兜一次；`SUBSCRIBER_PATTERNS` 放开 `thousand/million/billion`（英文标签是 "39 thousand subscribers"）。**只动粉丝获取，`postsText` 逻辑未改。**
@@ -21,6 +22,7 @@
 
 ## 待办
 
+- **远程服务器还没更新 crawler 代码**，不打补丁的话每天的任务照样抓空粉丝数（12-08 已经中招）。
 - 12-04 ~ 12-06 的 YouTube 粉丝数仍是空的，需要同法回填（重抓后 update）。
 - YouTube 视频数（`postsText` / `posts_count`）从 12-04 起也不对（裸数字或空），本次按要求没修。
 - 线上跑抓取的机器版本可能≠仓库 HEAD（今天的 `postsText` 裸数字用 HEAD 代码复现不出来），部署前先确认那台机器的 checkout。
