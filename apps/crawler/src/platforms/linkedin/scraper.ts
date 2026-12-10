@@ -13,9 +13,22 @@ type LinkedInArgs = {
   waitTimeoutMs: number;
 };
 
-export function normalizeCompanyPostsUrl(input) {
+export type LinkedInTarget =
+  | { kind: "company"; slug: string; url: string }
+  | { kind: "personal"; slug: string; vanityName: string; profileUrl: string; activityUrl: string }
+  | { kind: "other"; url: string };
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function parseLinkedInTarget(input: string): LinkedInTarget {
   const url = new URL(input);
-  // 国家子域（de/uk/fr...）和 www 是同一个公司页，但页面内 fetch 会变成跨源；
+  // 国家子域（de/uk/fr...）和 www 是同一个页面，但页面内 fetch 会变成跨源；
   // 统一到 www，保证分页请求和页面同源。
   if (/(^|\.)linkedin\.com$/i.test(url.hostname)) {
     url.hostname = "www.linkedin.com";
@@ -23,14 +36,36 @@ export function normalizeCompanyPostsUrl(input) {
   url.hash = "";
   url.search = "";
   const parts = url.pathname.split("/").filter(Boolean);
-  const companyIndex = parts.indexOf("company");
+  const lowerParts = parts.map((p) => p.toLowerCase());
+
+  const companyIndex = lowerParts.indexOf("company");
   if (companyIndex >= 0 && parts[companyIndex + 1]) {
-    url.pathname = `/company/${parts[companyIndex + 1]}/posts/`;
+    const slug = parts[companyIndex + 1];
+    url.pathname = `/company/${slug}/posts/`;
     url.searchParams.set("feedView", "all");
-  } else if (!url.pathname.endsWith("/")) {
+    return { kind: "company", slug, url: url.toString() };
+  }
+
+  const inIndex = lowerParts.indexOf("in");
+  if (inIndex >= 0 && parts[inIndex + 1]) {
+    const slug = parts[inIndex + 1];
+    const vanityName = safeDecodeURIComponent(slug);
+    const profileUrl = `https://www.linkedin.com/in/${slug}/`;
+    const activityUrl = `https://www.linkedin.com/in/${slug}/recent-activity/all/`;
+    return { kind: "personal", slug, vanityName, profileUrl, activityUrl };
+  }
+
+  if (!url.pathname.endsWith("/")) {
     url.pathname += "/";
   }
-  return url.toString();
+  return { kind: "other", url: url.toString() };
+}
+
+export function normalizeCompanyPostsUrl(input) {
+  const target = parseLinkedInTarget(input);
+  if (target.kind === "company") return target.url;
+  if (target.kind === "personal") return target.activityUrl;
+  return target.url;
 }
 
 function isFatalAccountError(error) {
@@ -49,8 +84,21 @@ function isUnavailableLinkedInUrl(url: string): boolean {
   }
 }
 
+function isLinkedInLoginUrl(url: string): boolean {
+  try {
+    const path = new URL(url).pathname;
+    return /^\/(?:login|uas\/login|authwall|checkpoint|signup)\b/i.test(path);
+  } catch {
+    return false;
+  }
+}
+
 function assertCompanyPageAvailable(page): void {
-  if (isUnavailableLinkedInUrl(page.url())) {
+  const currentUrl = page.url();
+  if (isLinkedInLoginUrl(currentUrl)) {
+    throw new Error("未登录 LinkedIn，请先在浏览器中登录");
+  }
+  if (isUnavailableLinkedInUrl(currentUrl)) {
     throw new Error(INVALID_COMPANY_LINK_MESSAGE);
   }
 }
@@ -90,7 +138,83 @@ function toContentRows(posts, source, args) {
   return rows;
 }
 
-// ── 账号资料（公司头） ──
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#(?:39|x27);/gi, "'");
+}
+
+function stripNonVisibleHtml(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+const GENERIC_LINKEDIN_TITLE_PARTS = new Set([
+  "linkedin",
+  "领英",
+  "动态",
+  "活动",
+  "activity",
+  "posts",
+  "recent activity",
+  "feed",
+  "login",
+  "sign in",
+  "登录",
+]);
+
+export type PersonalProfileHtmlResult = {
+  valid: boolean;
+  displayName: string;
+  followersText: string;
+  hasEmptyFeedCopy: boolean;
+  activityCount: number;
+};
+
+/**
+ * 解析个人动态页（/in/<slug>/recent-activity/all/）HTML：
+ *   - 个人主页 SSR 里普通账号常不带粉丝数，但动态页 HTML 稳定带有「关注者 N」或「N followers」；
+ *   - title 形如「动态 | Changan El Salvador | LinkedIn」或「Activity | Bill Gates | LinkedIn」；
+ *   - 无效个人链接也会返回 HTTP 200，但 title 会退化成「LinkedIn / 领英 | LinkedIn」且没有任何资料信号。
+ */
+export function parsePersonalProfileHtml(html: string): PersonalProfileHtmlResult {
+  const titleMatch = html.match(/<title>([^<]*)<\/title>/i);
+  const rawTitle = titleMatch ? decodeHtmlEntities(titleMatch[1]).trim() : "";
+  const titleParts = rawTitle
+    .split("|")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const namePart = titleParts.find((part) => !GENERIC_LINKEDIN_TITLE_PARTS.has(part.toLowerCase())) || "";
+
+  const visibleText = stripNonVisibleHtml(html);
+  const followers =
+    visibleText.match(/([\d.,]+\s*万?)\s*位关注者/)
+    || visibleText.match(/关注者\s*([\d.,]+\s*万?)/)
+    || visibleText.match(/([\d.,]+[KMB]?)\s*followers\b/i)
+    || visibleText.match(/\bfollowers\s*([\d.,]+[KMB]?)/i);
+  const followersText = followers ? followers[1].trim() : "";
+
+  // 只看可见正文，不扫描 <script> 里的客户端文案字典（无效页面同样会打包“目前没有可查看的内容”模板）。
+  const hasEmptyFeedCopy = containsEmptyFeedCopy(visibleText);
+  const activityCount = activityIdsFromRsc(html).length;
+  const valid = Boolean(namePart || followersText || activityCount > 0 || hasEmptyFeedCopy);
+
+  return {
+    valid,
+    displayName: namePart,
+    followersText,
+    hasEmptyFeedCopy,
+    activityCount,
+  };
+}
+
+// ── 账号资料（公司头 / 个人头） ──
 
 // 只取公司页 HTML 里的资料，不渲染页面；这样跳过主页导航时也能拿到 followers。
 async function collectProfileFromHtml(page, source) {
@@ -101,12 +225,36 @@ async function collectProfileFromHtml(page, source) {
   const text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
   const followers = text.match(/([\d.,]+\s*万?)\s*位关注者/) || text.match(/([\d.,]+[KMB]?)\s*followers/i);
   const title = html.match(/<title>([^<]*)<\/title>/i);
-  const displayName = title ? title[1].split(/[:：]/)[0].trim() : "";
+  const displayName = title ? decodeHtmlEntities(title[1]).split(/[:：]/)[0].trim() : "";
 
   return {
     ...source,
     displayName: displayName || source.account,
     followersText: followers ? followers[1].trim() : "",
+    followingText: "",
+    postsText: "",
+  };
+}
+
+async function collectPersonalProfileFromHtml(page, source, activityUrl: string) {
+  const response = await pageFetch(page, activityUrl);
+  if (isLinkedInLoginUrl(response.url)) {
+    throw new Error("未登录 LinkedIn，请先在浏览器中登录");
+  }
+  if (response.status === 404 || isUnavailableLinkedInUrl(response.url)) {
+    throw new Error(INVALID_COMPANY_LINK_MESSAGE);
+  }
+  if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+
+  const parsed = parsePersonalProfileHtml(response.text);
+  if (!parsed.valid) {
+    throw new Error(INVALID_COMPANY_LINK_MESSAGE);
+  }
+
+  return {
+    ...source,
+    displayName: parsed.displayName || source.account,
+    followersText: parsed.followersText,
     followingText: "",
     postsText: "",
   };
@@ -358,9 +506,9 @@ async function discoverOrganizationId(page, source) {
 
 // ── 空状态判断 ──
 
-// 公司主页一条动态都没有时，页面不渲染 feed：没有排序控件、没有帖子卡片，只会显示一句空状态文案。
+// 主页一条动态都没有时，页面不渲染 feed：公司页显示“还没有动态”等，个人动态页显示“目前没有可查看的内容”等。
 // 这种情况是“0 条”，不是抓取失败；文案随账号语言变，中英文都收几条。
-const EMPTY_FEED_COPY = /还没有动态|暂无企业快讯|暂时没有动态|还没有发布|No posts yet|No updates yet|No company updates|hasn't posted|has not posted/i;
+const EMPTY_FEED_COPY = /还没有动态|暂无企业快讯|暂时没有动态|还没有发布|目前没有可查看的内容|最近没有动态|Nothing to see for now|No posts yet|No updates yet|No company updates|hasn['’]t posted|has not posted/i;
 
 // RSC 响应里的中文可能是 \uXXXX 转义，原始文本和反转义后的文本都看一遍。
 function containsEmptyFeedCopy(text) {
@@ -668,10 +816,214 @@ async function ensureSortRecent(page, waitTimeoutMs = 15000, onResetRequests = n
   throw new Error("LinkedIn 动态排序切换失败：点击“最近搜索”后排序按钮没有变成“最新”。");
 }
 
+// ── 个人主页 RSC feed 抓取（ActivityDetail） ──
+
+const PERSONAL_PAGINATION_URL = "https://www.linkedin.com/flagship-web/rsc-action/actions/pagination?sduiid=com.linkedin.sdui.pagers.profile.ActivityDetail";
+
+export function buildPersonalPaginationBody({
+  vanityName,
+  startIndex,
+  count,
+  token = null,
+}: {
+  vanityName: string;
+  startIndex: number;
+  count: number;
+  token?: string | null;
+}): string {
+  const payload: Record<string, any> = {
+    vanityName,
+    contentType: "ProfileActivityContentType_ALL_POSTS",
+    feedType: "FeedType_CREATOR_PROFILE_ALL_CONTENT_VIEW",
+    boostableOnly: false,
+    collectionReferenceId: `ProfileRecentActivityAll-${vanityName}`,
+    startIndex,
+    count,
+  };
+  if (token) payload.token = token;
+
+  return JSON.stringify({
+    pagerId: "com.linkedin.sdui.pagers.profile.ActivityDetail",
+    clientArguments: {
+      $type: "proto.sdui.actions.requests.RequestedArguments",
+      requestedStateKeys: [],
+      payload,
+      requestMetadata: { $type: "proto.sdui.common.RequestMetadata" },
+      states: [],
+      screenId: "com.linkedin.sdui.flagshipnav.profile.ProfileRecentActivityAll",
+      knownTemplateIds: [],
+    },
+    paginationRequest: {
+      $type: "proto.sdui.actions.requests.PaginationRequest",
+      pagerId: "com.linkedin.sdui.pagers.profile.ActivityDetail",
+      requestedArguments: {
+        $type: "proto.sdui.actions.requests.RequestedArguments",
+        requestedStateKeys: [],
+        payload,
+        requestMetadata: { $type: "proto.sdui.common.RequestMetadata" },
+      },
+    },
+  });
+}
+
+async function ensureLinkedInOrigin(page, fallbackUrl = "https://www.linkedin.com/feed/"): Promise<void> {
+  const currentUrl = page.url?.() || "";
+  if (/^https:\/\/www\.linkedin\.com\//i.test(currentUrl) && !isLinkedInLoginUrl(currentUrl)) {
+    return;
+  }
+  await page.goto(fallbackUrl, { waitUntil: "domcontentloaded", timeout: 90000 }).catch(() => null);
+  await page.waitForTimeout(2000).catch(() => {});
+  assertCompanyPageAvailable(page);
+}
+
+async function readCsrfToken(page, template: any): Promise<string> {
+  const fromCookie = await page.evaluate(() => {
+    const match = document.cookie.match(/(?:^|;\s*)JSESSIONID="?([^";]+)"?/);
+    return match ? match[1] : "";
+  }).catch(() => "");
+  if (fromCookie) return fromCookie;
+
+  const fromTemplate = template?.connection?.headers?.["csrf-token"] || template?.connection?.headers?.["Csrf-Token"];
+  if (fromTemplate) return String(fromTemplate);
+
+  throw new Error("未登录 LinkedIn（缺少 JSESSIONID cookie）");
+}
+
+function randomDelayMs(minMs: number, maxMs: number): number {
+  if (maxMs <= minMs) return Math.max(0, minMs);
+  return minMs + Math.floor(Math.random() * (maxMs - minMs));
+}
+
+async function scrapePersonalAccountViaHttp(
+  page,
+  source,
+  vanityName: string,
+  csrfToken: string,
+  args: LinkedInArgs,
+  timing: { minDelayMs: number; maxDelayMs: number },
+) {
+  console.log(`正在抓取个人账号：${source.account} ${source.link}（vanityName=${vanityName}）`);
+  const connection = {
+    url: PERSONAL_PAGINATION_URL,
+    headers: {
+      "content-type": "application/json",
+      "csrf-token": csrfToken,
+      "x-li-rsc-stream": "true",
+    },
+  };
+
+  const posts = [];
+  const seen = new Set();
+  let startIndex = 0;
+  let token: string | null = null;
+  let emptyStreak = 0;
+
+  for (let pageNo = 1; pageNo <= PAGINATION_MAX_PAGES; pageNo++) {
+    const delay = randomDelayMs(timing.minDelayMs, timing.maxDelayMs);
+    if (delay > 0) await sleep(delay);
+
+    const body = buildPersonalPaginationBody({
+      vanityName,
+      startIndex,
+      count: PAGINATION_PAGE_SIZE,
+      token,
+    });
+    const text = await fetchPagination(page, connection, body);
+
+    const activityIds = activityIdsFromRsc(text);
+    const pagePosts = parseRscFeed(text, activityIds);
+    let added = 0;
+    let oldestPublishMs = Infinity;
+    for (const post of pagePosts) {
+      const publishMs = Date.parse(post.publishIso);
+      if (Number.isFinite(publishMs)) oldestPublishMs = Math.min(oldestPublishMs, publishMs);
+      if (seen.has(post.activityId)) continue;
+      seen.add(post.activityId);
+      posts.push(post);
+      added += 1;
+    }
+
+    const nextTokenMatch = text.match(/"token":"([^"]+)"/);
+    const nextToken = nextTokenMatch ? nextTokenMatch[1] : null;
+
+    if (pageNo === 1 && posts.length === 0 && !nextToken) {
+      if (containsEmptyFeedCopy(text)) {
+        console.log(`账号 ${source.account} 个人主页没有动态，按 0 条记录。`);
+        return [];
+      }
+      throw new Error(`账号 ${source.account} 个人动态初始分页响应里没有 token。`);
+    }
+
+    console.log(
+      `个人动态第 ${pageNo} 页：startIndex=${startIndex} 返回 ${pagePosts.length} 条，新增 ${added} 条，累计 ${posts.length} 条，`
+      + `最早 ${Number.isFinite(oldestPublishMs) ? new Date(oldestPublishMs).toISOString() : "无"}`,
+    );
+
+    if (args.sinceTime != null && Number.isFinite(oldestPublishMs) && oldestPublishMs < args.sinceTime) {
+      console.log(`已到窗口起点（最早帖子早于 ${new Date(args.sinceTime).toISOString()}），停止。`);
+      break;
+    }
+    if (!nextToken || nextToken === token) {
+      console.log("没有更多个人动态分页 token，停止。");
+      break;
+    }
+
+    if (added === 0) emptyStreak += 1;
+    else emptyStreak = 0;
+    if (emptyStreak >= 2) {
+      console.log("连续两页没有新内容，停止。");
+      break;
+    }
+
+    token = nextToken;
+    startIndex += PAGINATION_PAGE_SIZE;
+  }
+
+  return posts;
+}
+
+async function scrapePersonalAccountWithRetry(
+  page,
+  source,
+  target: Extract<LinkedInTarget, { kind: "personal" }>,
+  template: any,
+  args: LinkedInArgs,
+  timing: { minDelayMs: number; maxDelayMs: number; retryDelayMs: number },
+) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= ACCOUNT_SCRAPE_ATTEMPTS; attempt++) {
+    try {
+      await ensureLinkedInOrigin(page);
+      const accountRow = await collectPersonalProfileFromHtml(page, source, target.activityUrl);
+      const csrfToken = await readCsrfToken(page, template);
+      if (timing.minDelayMs > 0) await sleep(Math.min(1000, timing.minDelayMs));
+      const posts = await scrapePersonalAccountViaHttp(page, source, target.vanityName, csrfToken, args, timing);
+      return { accountRow, posts };
+    } catch (error: any) {
+      lastError = error;
+      if (isInvalidCompanyLinkError(error) || isFatalAccountError(error)) throw error;
+      console.error(`个人账号 ${source.account} 抓取失败（第 ${attempt}/${ACCOUNT_SCRAPE_ATTEMPTS} 次）：${error?.message || error}`);
+      if (attempt < ACCOUNT_SCRAPE_ATTEMPTS && timing.retryDelayMs > 0) await sleep(timing.retryDelayMs);
+    }
+  }
+  throw lastError;
+}
+
 // ── main ──
 
 
-export function createLinkedInScraper(): PlatformScraper {
+export type LinkedInScraperOptions = {
+  paginationMinDelayMs?: number;
+  paginationMaxDelayMs?: number;
+  retryDelayMs?: number;
+};
+
+export function createLinkedInScraper(options: LinkedInScraperOptions = {}): PlatformScraper {
+  const timing = {
+    minDelayMs: options.paginationMinDelayMs ?? PAGINATION_MIN_DELAY_MS,
+    maxDelayMs: options.paginationMaxDelayMs ?? PAGINATION_MAX_DELAY_MS,
+    retryDelayMs: options.retryDelayMs ?? RETRY_DELAY_MS,
+  };
   let template: any = null;
   let templateAccount: string | null = null;
   // prepare 阶段已经确认“没有动态”的公司：抓取时直接记 0 条，不打开公司页、不走分页接口。
@@ -683,10 +1035,26 @@ export function createLinkedInScraper(): PlatformScraper {
 
     async prepare(ctx) {
       if (!ctx.accounts?.length) throw new Error("LinkedIn 缺少账号");
-      const companies = ctx.accounts
-        .map((account) => ({ ...account, link: normalizeCompanyPostsUrl(account.link) }))
-        .filter((account) => /\/company\//i.test(account.link));
-      if (!companies.length) throw new Error("LinkedIn 账号列表里没有公司主页（/company/）");
+      const parsedAccounts = ctx.accounts.map((account) => ({
+        account,
+        target: parseLinkedInTarget(account.link),
+      }));
+      const companies = parsedAccounts
+        .filter((item): item is { account: any; target: Extract<LinkedInTarget, { kind: "company" }> } => item.target.kind === "company")
+        .map((item) => ({ ...item.account, link: item.target.url }));
+      const personals = parsedAccounts
+        .filter((item): item is { account: any; target: Extract<LinkedInTarget, { kind: "personal" }> } => item.target.kind === "personal");
+
+      if (!companies.length && !personals.length) {
+        throw new Error("LinkedIn 账号列表里没有公司主页（/company/）或个人主页（/in/）");
+      }
+
+      if (!companies.length) {
+        // 纯个人号任务不需要抓公司模板，但要先把页面切到 www.linkedin.com，保证同源 fetch 和 JSESSIONID cookie 可用。
+        await ensureLinkedInOrigin(ctx.page);
+        console.log(`LinkedIn 本次均为个人主页（${personals.length} 个），跳过公司分页模板抓取。`);
+        return;
+      }
 
       // 模板页必须是“有动态”的公司：排序控件和首屏分页请求只在有 feed 的页面上才有。
       // 没有动态的公司页不是错误，先跳过，让它的账号流程按 0 条记录。
@@ -707,14 +1075,46 @@ export function createLinkedInScraper(): PlatformScraper {
     },
 
     async scrapeAccount(ctx: AccountContext): Promise<AccountScrapeResult> {
-      const source = { ...ctx.account, link: normalizeCompanyPostsUrl(ctx.account.link) };
-      if (!/\/company\//i.test(source.link)) {
-        // 个人主页不是公司 RSC 抓取的目标；但如果它本身是无效链接，
-        // 也要按统一的链接错误提示，而不是报成“不支持的页面类型”。
-        await ctx.page.goto(source.link, { waitUntil: "domcontentloaded", timeout: 90000 }).catch(() => null);
-        assertCompanyPageAvailable(ctx.page);
-        throw new Error(`非公司主页（/company/），RSC 公司动态抓取不支持：${source.link}`);
+      const target = parseLinkedInTarget(ctx.account.link);
+      const args: LinkedInArgs = {
+        sinceTime: ctx.sinceTsMs,
+        untilTime: ctx.untilTsMs,
+        rangeTimeZone: process.env.SCRAPE_TIMEZONE || "Asia/Shanghai",
+        limit: ctx.limit,
+        waitTimeoutMs: 45000,
+      };
+
+      if (target.kind === "personal") {
+        const source = { ...ctx.account, link: target.activityUrl };
+        try {
+          const { accountRow, posts } = await scrapePersonalAccountWithRetry(
+            ctx.page,
+            source,
+            target,
+            template,
+            args,
+            timing,
+          );
+          const contentRows = toContentRows(posts, source, args);
+          console.log(`个人账号 ${source.account} 检测完成：发现 ${posts.length} 条帖子，周期内保留 ${contentRows.length} 条。`);
+          return { accountRow, contentRows };
+        } catch (error: any) {
+          if (isFatalAccountError(error)) {
+            throw new FatalPlatformError(`LinkedIn 抓取已停止：${error.message}`);
+          }
+          throw error;
+        }
       }
+
+      if (target.kind !== "company") {
+        // 既不是公司主页也不是个人主页；但如果它本身是无效链接，
+        // 也要按统一的链接错误提示，而不是报成“不支持的页面类型”。
+        await ctx.page.goto(target.url, { waitUntil: "domcontentloaded", timeout: 90000 }).catch(() => null);
+        assertCompanyPageAvailable(ctx.page);
+        throw new Error(`非公司或个人主页（/company/ 或 /in/），LinkedIn RSC 动态抓取不支持：${target.url}`);
+      }
+
+      const source = { ...ctx.account, link: target.url };
 
       // 公司在模板阶段已经确认没有动态：这是 0 条，不是失败，也不该因为没有分页模板报错。
       if (emptyAccounts.has(source.account)) {
@@ -723,14 +1123,6 @@ export function createLinkedInScraper(): PlatformScraper {
       }
 
       if (!template) throw new Error("LinkedIn 模板未初始化");
-
-      const args: LinkedInArgs = {
-        sinceTime: ctx.sinceTsMs,
-        untilTime: ctx.untilTsMs,
-        rangeTimeZone: process.env.SCRAPE_TIMEZONE || "Asia/Shanghai",
-        limit: ctx.limit,
-        waitTimeoutMs: 45000,
-      };
 
       try {
         let organizationId = source.account === templateAccount ? template.organizationId : "";
