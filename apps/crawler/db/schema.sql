@@ -40,6 +40,7 @@ create table social_accounts (
   handle text not null,
   display_name text,
   profile_url text not null,
+  canonical_url text,
   external_account_id text,
   active boolean not null default true,
   metadata_json jsonb not null default '{}'::jsonb,
@@ -51,6 +52,9 @@ create table social_accounts (
 create index idx_social_accounts_platform_id on social_accounts (platform_id);
 create index idx_social_accounts_active on social_accounts (active);
 create index idx_social_accounts_handle on social_accounts (handle);
+create unique index uq_social_accounts_platform_canonical_url
+  on social_accounts (platform_id, canonical_url)
+  where canonical_url is not null;
 
 -- 3. 内容维表
 create table social_contents (

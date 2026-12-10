@@ -1,4 +1,5 @@
 import { openDatabase } from "@changan/db";
+import { normalizeAccountUrl } from "@changan/db/account-url";
 import {
   createCommentJob,
   getCommentJob,
@@ -41,6 +42,15 @@ function json(status: number, body: unknown): Response {
 
 function fail(status: number, message: string): Response {
   return json(status, { error: message });
+}
+
+class AccountConflictError extends Error {
+  conflict: Json;
+  constructor(message: string, conflict: Json) {
+    super(message);
+    this.name = "AccountConflictError";
+    this.conflict = conflict;
+  }
 }
 
 async function readJson(request: Request): Promise<Json> {
@@ -1067,6 +1077,8 @@ async function findAccountDetail(pool: any, accountId: string): Promise<Json | n
          select followers_count, following_count, posts_count, captured_ts_ms
            from account_daily_metrics
           where account_id = a.id
+            and error_code is null
+            and (followers_count is not null or following_count is not null or posts_count is not null)
           order by captured_ts_ms desc
           limit 1
        ) am on true
@@ -1407,15 +1419,26 @@ async function importAccounts(pool: any, body: Json): Promise<Json> {
     const category = await ensureCategory(client, accountType);
     for (const raw of rows) {
       if (!raw || typeof raw !== "object") { skipped += 1; continue; }
-      const platformCode = text((raw as Json).platformCode).toLowerCase();
-      const handle = text((raw as Json).handle);
-      const profileUrl = text((raw as Json).profileUrl);
-      const displayName = text((raw as Json).displayName) || handle;
-      if (!platformCode || !handle || !profileUrl) {
-        errors.push(`账号 ${handle || "(空)"} 缺少平台、标识或链接`);
+      const rawPlatformCode = text((raw as Json).platformCode).toLowerCase();
+      const rawHandle = text((raw as Json).handle);
+      const rawProfileUrl = text((raw as Json).profileUrl);
+      const rawDisplayName = text((raw as Json).displayName);
+      if (!rawProfileUrl) {
+        errors.push(`账号 ${rawHandle || "(空)"} 缺少主页链接`);
         skipped += 1;
         continue;
       }
+      const norm = normalizeAccountUrl(rawProfileUrl, rawPlatformCode || undefined);
+      if (!norm.ok) {
+        errors.push(`账号 ${rawHandle || rawProfileUrl} 链接无效：${norm.message}`);
+        skipped += 1;
+        continue;
+      }
+      const platformCode = rawPlatformCode || norm.platform;
+      const handle = norm.handle;
+      const profileUrl = norm.profileUrl;
+      const canonicalUrl = norm.canonicalUrl;
+      const displayName = rawDisplayName || (rawHandle && rawHandle.toLowerCase() !== handle.toLowerCase() ? rawHandle : handle);
       try {
         const platform = await client.query("select id from platforms where code = $1 and enabled = true", [platformCode]);
         if (!platform.rows.length) {
@@ -1426,29 +1449,32 @@ async function importAccounts(pool: any, body: Json): Promise<Json> {
         const platformId = platform.rows[0].id;
         const now = Date.now();
         const existing = await client.query(
-          "select id from social_accounts where platform_id = $1 and handle = $2",
-          [platformId, handle],
+          `select id from social_accounts
+            where platform_id = $1 and (canonical_url = $2 or handle = $3)
+            limit 1`,
+          [platformId, canonicalUrl, handle],
         );
         const accountId = existing.rows.length ? existing.rows[0].id : prefixedId("account");
         if (existing.rows.length) {
           await client.query(
             `update social_accounts
-                set account_type = case
+                set canonical_url = coalesce(canonical_url, $4),
+                    account_type = case
                       when account_type is null or btrim(account_type) = '' then $2
                       else account_type
                     end,
                     updated_ts_ms = $3
               where id = $1`,
-            [accountId, accountType, now],
+            [accountId, accountType, now, canonicalUrl],
           );
           updated += 1;
         } else {
           await client.query(
             `insert into social_accounts(
-               id, platform_id, handle, display_name, profile_url, active,
+               id, platform_id, handle, display_name, profile_url, canonical_url, active,
                metadata_json, created_ts_ms, updated_ts_ms, account_type
-             ) values ($1, $2, $3, $4, $5, true, '{"source":"excel_import"}'::jsonb, $6, $6, $7)`,
-            [accountId, platformId, handle, displayName, profileUrl, now, accountType],
+             ) values ($1, $2, $3, $4, $5, $6, true, '{"source":"excel_import"}'::jsonb, $7, $7, $8)`,
+            [accountId, platformId, handle, displayName, profileUrl, canonicalUrl, now, accountType],
           );
           created += 1;
         }
@@ -1473,15 +1499,37 @@ async function importAccounts(pool: any, body: Json): Promise<Json> {
   return { created, updated, skipped, errors };
 }
 
+async function loadConflictInfo(client: any, accountId: string): Promise<Json> {
+  const res = await client.query(
+    `select a.id, a.handle, a.display_name, a.profile_url, a.active,
+            ${accountTypesSelect},
+            (select count(*)::int from social_contents sc where sc.account_id = a.id) as content_count
+       from social_accounts a
+      where a.id = $1`,
+    [accountId],
+  );
+  const row = res.rows[0];
+  if (!row) return { id: accountId, handle: "", displayName: null, profileUrl: "", active: true, accountTypes: [], contentCount: 0 };
+  const accountTypes = Array.isArray(row.account_types) ? row.account_types.filter(Boolean) : [];
+  return {
+    id: row.id,
+    handle: row.handle,
+    displayName: row.display_name || null,
+    profileUrl: row.profile_url,
+    active: Boolean(row.active),
+    accountTypes,
+    contentCount: Number(row.content_count || 0),
+  };
+}
+
 async function saveAccount(
   pool: any,
   body: Json,
   existingId?: string,
 ): Promise<Json> {
-  const platformId = text(body.platformId);
-  const handle = text(body.handle);
+  const inputPlatformId = text(body.platformId);
   const displayName = text(body.displayName) || null;
-  const profileUrl = text(body.profileUrl);
+  const rawProfileUrl = text(body.profileUrl);
   const rawTypes = Array.isArray(body.accountTypes)
     ? body.accountTypes
     : body.accountType
@@ -1490,9 +1538,8 @@ async function saveAccount(
   const accountTypes = [...new Set(rawTypes.map((value: unknown) => text(value).trim()).filter(Boolean))];
   const active = bool(body.active, true);
 
-  if (!existingId && !platformId) throw new Error("缺少 platformId");
-  if (!handle) throw new Error("缺少 handle");
-  if (!profileUrl) throw new Error("缺少 profileUrl");
+  if (!existingId && !inputPlatformId) throw new Error("缺少 platformId");
+  if (!rawProfileUrl) throw new Error("缺少主页链接");
   if (!accountTypes.length) throw new Error("请选择至少一个账号类型");
   if (accountTypes.some((type) => type.length > 100)) throw new Error("账号类型不能超过 100 个字符");
 
@@ -1500,6 +1547,33 @@ async function saveAccount(
   const client = await pool.connect();
   try {
     await client.query("begin");
+
+    let platformId = inputPlatformId;
+    let platformCode = "";
+    if (existingId) {
+      const current = await client.query(
+        `select a.platform_id, p.code as platform_code
+           from social_accounts a
+           join platforms p on p.id = a.platform_id
+          where a.id = $1`,
+        [existingId],
+      );
+      if (!current.rows.length) throw new Error("账号不存在");
+      platformId = current.rows[0].platform_id;
+      platformCode = current.rows[0].platform_code;
+    } else {
+      const plat = await client.query("select id, code from platforms where id = $1", [platformId]);
+      if (!plat.rows.length) throw new Error("平台不存在");
+      platformCode = plat.rows[0].code;
+    }
+
+    const norm = normalizeAccountUrl(rawProfileUrl, platformCode);
+    if (!norm.ok) throw new Error(norm.message);
+
+    const handle = norm.handle;
+    const profileUrl = norm.profileUrl;
+    const canonicalUrl = norm.canonicalUrl;
+
     const categories: { id: string; name: string }[] = [];
     for (const type of accountTypes) {
       const category = await ensureCategory(client, type);
@@ -1507,39 +1581,61 @@ async function saveAccount(
     }
 
     let accountId = existingId || "";
-    // 同一平台同一 handle 就是同一个账号：换分组再添加时复用已有记录、只追加分组，
-    // 不再让 (platform_id, handle) 唯一键把“另一个分组下没有这个账号”变成报错。
+    // 同一平台同一规范化主页链接就是同一个账号：换分组再添加时复用已有记录、只追加分组，
+    // 编辑时如果改到了另一个已存在的链接，返回冲突账号详情并引导一键合并。
     let mergedIntoExisting = false;
     let existingProfileUrl: string | null = null;
     const addedGroups: string[] = [];
     if (existingId) {
+      const conflictRow = await client.query(
+        `select id from social_accounts
+          where platform_id = $1
+            and id <> $2
+            and (canonical_url = $3 or handle = $4)
+          limit 1`,
+        [platformId, existingId, canonicalUrl, handle],
+      );
+      if (conflictRow.rows.length) {
+        const conflict = await loadConflictInfo(client, conflictRow.rows[0].id);
+        const groupsText = conflict.accountTypes.length ? conflict.accountTypes.join("、") : "未分组";
+        throw new AccountConflictError(
+          `该主页链接已存在于账号「${conflict.displayName || conflict.handle}」（分组：${groupsText}），可直接合并到该账号`,
+          conflict,
+        );
+      }
       const updated = await client.query(
         `update social_accounts
-            set handle = $2, display_name = $3, profile_url = $4,
-                account_type = $5, active = $6, updated_ts_ms = $7
+            set handle = $2, display_name = $3, profile_url = $4, canonical_url = $5,
+                account_type = $6, active = $7, updated_ts_ms = $8
           where id = $1
           returning id`,
-        [existingId, handle, displayName, profileUrl, primaryType, active, Date.now()],
+        [existingId, handle, displayName, profileUrl, canonicalUrl, primaryType, active, Date.now()],
       );
       if (!updated.rows.length) throw new Error("账号不存在");
     } else {
       const sameAccount = await client.query(
-        "select id, profile_url from social_accounts where platform_id = $1 and handle = $2",
-        [platformId, handle],
+        `select id, profile_url from social_accounts
+          where platform_id = $1 and (canonical_url = $2 or handle = $3)
+          limit 1`,
+        [platformId, canonicalUrl, handle],
       );
       if (sameAccount.rows.length) {
         accountId = sameAccount.rows[0].id;
         mergedIntoExisting = true;
         existingProfileUrl = sameAccount.rows[0].profile_url ?? null;
+        await client.query(
+          `update social_accounts set canonical_url = coalesce(canonical_url, $2) where id = $1`,
+          [accountId, canonicalUrl],
+        );
       } else {
         accountId = prefixedId("account");
         const now = Date.now();
         await client.query(
           `insert into social_accounts(
-             id, platform_id, handle, display_name, profile_url, active,
+             id, platform_id, handle, display_name, profile_url, canonical_url, active,
              metadata_json, created_ts_ms, updated_ts_ms, account_type
-           ) values ($1, $2, $3, $4, $5, $6, '{}'::jsonb, $7, $7, $8)`,
-          [accountId, platformId, handle, displayName, profileUrl, active, now, primaryType],
+           ) values ($1, $2, $3, $4, $5, $6, $7, '{}'::jsonb, $8, $8, $9)`,
+          [accountId, platformId, handle, displayName, profileUrl, canonicalUrl, active, now, primaryType],
         );
       }
     }
@@ -1586,6 +1682,209 @@ async function saveAccount(
       dto.existingProfileUrl = existingProfileUrl;
     }
     return dto;
+  } catch (error) {
+    await client.query("rollback").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function mergeAccountInto(
+  pool: any,
+  sourceId: string,
+  body: Json,
+): Promise<Json> {
+  const targetId = text(body.targetAccountId);
+  if (!targetId) throw new Error("缺少 targetAccountId");
+  if (sourceId === targetId) throw new Error("不能将账号合并到自身");
+
+  const extraTypes = Array.isArray(body.accountTypes)
+    ? [...new Set(body.accountTypes.map((v: unknown) => text(v).trim()).filter(Boolean))]
+    : [];
+
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const pair = await client.query(
+      `select id, platform_id, handle, display_name, profile_url, active
+         from social_accounts
+        where id in ($1, $2)`,
+      [sourceId, targetId],
+    );
+    const source = pair.rows.find((r: any) => r.id === sourceId);
+    const target = pair.rows.find((r: any) => r.id === targetId);
+    if (!source) throw new Error("待合并的原账号不存在");
+    if (!target) throw new Error("目标账号不存在");
+    if (source.platform_id !== target.platform_id) {
+      throw new Error("不同平台的账号不能合并");
+    }
+
+    // 1. Merge overlapping social_contents (same platform_id + external_content_id)
+    const contentPairs = await client.query(
+      `select sc_m.id as master_content_id, sc_s.id as slave_content_id
+         from social_contents sc_s
+         join social_contents sc_m
+           on sc_m.platform_id = sc_s.platform_id
+          and sc_m.account_id = $1
+          and sc_m.external_content_id = sc_s.external_content_id
+        where sc_s.account_id = $2
+          and sc_s.external_content_id is not null`,
+      [targetId, sourceId],
+    );
+    for (const row of contentPairs.rows) {
+      await client.query(
+        `update social_contents m
+            set first_seen_ts_ms = least(m.first_seen_ts_ms, s.first_seen_ts_ms),
+                last_seen_ts_ms = greatest(m.last_seen_ts_ms, s.last_seen_ts_ms),
+                updated_ts_ms = greatest(m.updated_ts_ms, s.updated_ts_ms),
+                publish_ts_ms = coalesce(m.publish_ts_ms, s.publish_ts_ms),
+                title = coalesce(nullif(m.title, ''), s.title),
+                content_summary = coalesce(nullif(m.content_summary, ''), s.content_summary),
+                content_type = coalesce(nullif(m.content_type, ''), s.content_type)
+           from social_contents s
+          where m.id = $1 and s.id = $2`,
+        [row.master_content_id, row.slave_content_id],
+      );
+      // Avoid (content_id, run_id) collision if both scraped the exact same post in the same run
+      await client.query(
+        `delete from content_daily_metrics s
+          where s.content_id = $2
+            and exists (
+              select 1 from content_daily_metrics m
+               where m.content_id = $1 and m.run_id = s.run_id
+            )`,
+        [row.master_content_id, row.slave_content_id],
+      );
+      await client.query(
+        `update content_daily_metrics set content_id = $1, account_id = $2 where content_id = $3`,
+        [row.master_content_id, targetId, row.slave_content_id],
+      );
+      await client.query(
+        `update scrape_raw_records set content_id = $1, account_id = $2 where content_id = $3`,
+        [row.master_content_id, targetId, row.slave_content_id],
+      );
+      await client.query(
+        `update comment set content_id = $1, account_id = $2 where content_id = $3`,
+        [row.master_content_id, targetId, row.slave_content_id],
+      );
+      await client.query(`delete from social_contents where id = $1`, [row.slave_content_id]);
+    }
+
+    // 2. Preserve external_account_id & metadata_json cache on target
+    await client.query(
+      `update social_accounts m
+          set external_account_id = coalesce(nullif(m.external_account_id, ''), s.external_account_id),
+              metadata_json = coalesce(s.metadata_json, '{}'::jsonb) || coalesce(m.metadata_json, '{}'::jsonb),
+              updated_ts_ms = $3
+         from social_accounts s
+        where m.id = $1 and s.id = $2`,
+      [targetId, sourceId, Date.now()],
+    );
+
+    // 3. Union category memberships from source + requested accountTypes
+    const addedGroups: string[] = [];
+    const movedCats = await client.query(
+      `insert into account_category_members(account_id, category_id, created_ts_ms)
+       select $1, m.category_id, m.created_ts_ms
+         from account_category_members m
+        where m.account_id = $2
+       on conflict (account_id, category_id) do nothing
+       returning category_id`,
+      [targetId, sourceId],
+    );
+    if (movedCats.rows.length) {
+      const catNames = await client.query(
+        `select name from account_categories where id = any($1::text[])`,
+        [movedCats.rows.map((r: any) => r.category_id)],
+      );
+      for (const r of catNames.rows) addedGroups.push(r.name);
+    }
+    const now = Date.now();
+    for (const type of extraTypes) {
+      const category = await ensureCategory(client, type);
+      const inserted = await client.query(
+        `insert into account_category_members(account_id, category_id, created_ts_ms)
+         values ($1, $2, $3)
+         on conflict (account_id, category_id) do nothing
+         returning account_id`,
+        [targetId, category.id, now],
+      );
+      if (inserted.rows.length && !addedGroups.includes(category.name)) addedGroups.push(category.name);
+    }
+
+    // 4. Move remaining account references (safely skip any same-run duplicate row)
+    await client.query(`update social_contents set account_id = $1 where account_id = $2`, [targetId, sourceId]);
+    await client.query(`update content_daily_metrics set account_id = $1 where account_id = $2`, [targetId, sourceId]);
+    await client.query(
+      `delete from account_daily_metrics s
+        where s.account_id = $2
+          and exists (select 1 from account_daily_metrics m where m.account_id = $1 and m.run_id = s.run_id)`,
+      [targetId, sourceId],
+    );
+    await client.query(`update account_daily_metrics set account_id = $1 where account_id = $2`, [targetId, sourceId]);
+    await client.query(
+      `delete from scrape_run_accounts s
+        where s.account_id = $2
+          and exists (select 1 from scrape_run_accounts m where m.account_id = $1 and m.run_id = s.run_id)`,
+      [targetId, sourceId],
+    );
+    await client.query(`update scrape_run_accounts set account_id = $1 where account_id = $2`, [targetId, sourceId]);
+    await client.query(`update scrape_raw_records set account_id = $1 where account_id = $2`, [targetId, sourceId]);
+    await client.query(`update comment set account_id = $1 where account_id = $2`, [targetId, sourceId]);
+
+    // 5. Repoint JSONB account_id arrays
+    const tasksWithIds = await client.query(
+      `select id, params from scrape_tasks
+        where params ? 'accountIds'
+          and exists (select 1 from jsonb_array_elements_text(params->'accountIds') e where e = $1)`,
+      [sourceId],
+    );
+    for (const row of tasksWithIds.rows) {
+      const orig: string[] = Array.isArray(row.params?.accountIds) ? row.params.accountIds : [];
+      const mapped = [...new Set(orig.map((id) => (id === sourceId ? targetId : id)))];
+      await client.query(`update scrape_tasks set params = $2::jsonb where id = $1`, [
+        row.id,
+        JSON.stringify({ ...row.params, accountIds: mapped }),
+      ]);
+    }
+    const cjobs = await client.query(
+      `select id, account_ids from comment_jobs
+        where exists (select 1 from jsonb_array_elements_text(account_ids) e where e = $1)`,
+      [sourceId],
+    );
+    for (const row of cjobs.rows) {
+      const orig: string[] = Array.isArray(row.account_ids) ? row.account_ids : [];
+      const mapped = [...new Set(orig.map((id) => (id === sourceId ? targetId : id)))];
+      await client.query(`update comment_jobs set account_ids = $2::jsonb where id = $1`, [
+        row.id,
+        JSON.stringify(mapped),
+      ]);
+    }
+
+    // 6. Delete source account
+    await client.query(`delete from social_accounts where id = $1`, [sourceId]);
+
+    await client.query("commit");
+
+    const saved = await pool.query(
+      `select a.id, a.platform_id, p.code as platform_code, p.name as platform_name,
+              a.handle, a.display_name, a.profile_url, a.external_account_id,
+              a.active, a.account_type, a.created_ts_ms, a.updated_ts_ms,
+              ${accountTypesSelect}
+         from social_accounts a
+         join platforms p on p.id = a.platform_id
+        where a.id = $1`,
+      [targetId],
+    );
+    return {
+      account: {
+        ...accountDto(saved.rows[0]),
+        merged: true,
+        mergedGroups: addedGroups,
+      },
+      deletedSourceId: sourceId,
+    };
   } catch (error) {
     await client.query("rollback").catch(() => {});
     throw error;
@@ -1919,6 +2218,11 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       const body = await readJson(request);
       return json(200, { account: await saveAccount(handle.pool, body, decodeURIComponent(accountMatch[1])) });
     }
+    const accountMergeMatch = path.match(/^\/api\/accounts\/([^/]+)\/merge$/);
+    if (method === "POST" && accountMergeMatch) {
+      const body = await readJson(request);
+      return json(200, await mergeAccountInto(handle.pool, decodeURIComponent(accountMergeMatch[1]), body));
+    }
     const activeMatch = path.match(/^\/api\/accounts\/([^/]+)\/active$/);
     if (method === "PATCH" && activeMatch) {
       const body = await readJson(request);
@@ -1933,8 +2237,23 @@ export async function handleApiRequest(request: Request): Promise<Response> {
     }
     return fail(404, "接口不存在");
   } catch (error: any) {
+    if (error instanceof AccountConflictError) {
+      return json(409, {
+        error: error.message,
+        code: "ACCOUNT_CONFLICT",
+        conflict: error.conflict,
+      });
+    }
     const message = error?.message || String(error);
-    if (error?.code === "23505") return fail(409, "同一平台下 handle 已存在");
+    if (error?.code === "23505") {
+      if (error?.constraint === "uq_social_accounts_platform_canonical_url") {
+        return fail(409, "同一平台下该主页链接已存在");
+      }
+      if (error?.constraint === "uq_social_accounts_platform_handle") {
+        return fail(409, "同一平台下账号标识已存在");
+      }
+      return fail(409, "记录已存在，请勿重复提交");
+    }
     console.error(`[api] ${request.method} ${request.url} ${message}`);
     return fail(400, message);
   }

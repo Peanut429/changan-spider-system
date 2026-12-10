@@ -16,6 +16,7 @@ export const socialAccounts = pgTable("social_accounts", {
   handle: text("handle").notNull(),
   displayName: text("display_name"),
   profileUrl: text("profile_url").notNull(),
+  canonicalUrl: text("canonical_url"),
   externalAccountId: text("external_account_id"),
   active: boolean("active").notNull(),
   metadataJson: jsonb("metadata_json").notNull(),
@@ -24,6 +25,7 @@ export const socialAccounts = pgTable("social_accounts", {
   accountType: varchar("account_type", { length: 100 }),
 }, (table) => [
   uniqueIndex("uq_social_accounts_platform_handle").on(table.platformId, table.handle),
+  uniqueIndex("uq_social_accounts_platform_canonical_url").on(table.platformId, table.canonicalUrl),
 ]);
 
 export const socialContents = pgTable("social_contents", {

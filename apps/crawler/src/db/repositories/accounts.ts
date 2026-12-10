@@ -1,4 +1,5 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
+import { normalizeAccountUrl } from "@changan/db/account-url";
 import type { Database } from "../factory.ts";
 import { socialAccounts } from "../schema.ts";
 import { nowTsMs } from "../../core/db-time.ts";
@@ -38,18 +39,47 @@ export async function saveTikTokIdentity(
 
 export async function ensureAccount(db: Database, platformId: string, row: any): Promise<string> {
   const now = nowTsMs();
-  const handle = String(row.account || row.handle || row.username || "").trim();
-  if (!handle) throw new Error("账号行缺少 account 字段");
+  const rawHandle = String(row.account || row.handle || row.username || "").trim();
+  if (!rawHandle) throw new Error("账号行缺少 account 字段");
 
-  const profileUrl = String(row.profileUrl || row.link || row.url || "").trim() || `unknown:${handle}`;
+  const rawProfileUrl = String(row.profileUrl || row.link || row.url || "").trim();
+  const norm = rawProfileUrl ? normalizeAccountUrl(rawProfileUrl) : null;
+  const canonicalUrl = norm?.ok ? norm.canonicalUrl : null;
+  const profileUrl = norm?.ok ? norm.profileUrl : (rawProfileUrl || `unknown:${rawHandle}`);
+  const handle = norm?.ok ? norm.handle : rawHandle;
+
+  // 先按规范化链接或 handle 命中已有账号，避免重复建号
+  const lookupCondition = canonicalUrl
+    ? and(
+        eq(socialAccounts.platformId, platformId),
+        or(
+          eq(socialAccounts.canonicalUrl, canonicalUrl),
+          eq(socialAccounts.handle, rawHandle),
+          eq(socialAccounts.handle, handle),
+        ),
+      )
+    : and(
+        eq(socialAccounts.platformId, platformId),
+        eq(socialAccounts.handle, rawHandle),
+      );
+
+  const existing = await db
+    .select({ id: socialAccounts.id })
+    .from(socialAccounts)
+    .where(lookupCondition)
+    .limit(1);
+
+  if (existing[0]?.id) return existing[0].id;
+
   const inserted = await db
     .insert(socialAccounts)
     .values({
       id: prefixedId("account"),
       platformId,
       handle,
-      displayName: textOrNull(row.displayName || row.channel || row.account),
+      displayName: textOrNull(row.displayName || row.channel || rawHandle),
       profileUrl,
+      canonicalUrl,
       externalAccountId: textOrNull(row.externalAccountId || row.channelId || row.tikhubUserId),
       active: true,
       metadataJson: {
@@ -58,24 +88,19 @@ export async function ensureAccount(db: Database, platformId: string, row: any):
       createdTsMs: now,
       updatedTsMs: now,
     })
-    .onConflictDoNothing({
-      target: [socialAccounts.platformId, socialAccounts.handle],
-    })
+    .onConflictDoNothing()
     .returning({ id: socialAccounts.id });
 
   if (inserted[0]?.id) return inserted[0].id;
 
-  const existing = await db
+  const retryExisting = await db
     .select({ id: socialAccounts.id })
     .from(socialAccounts)
-    .where(and(
-      eq(socialAccounts.platformId, platformId),
-      eq(socialAccounts.handle, handle),
-    ))
+    .where(lookupCondition)
     .limit(1);
 
-  if (!existing[0]?.id) {
+  if (!retryExisting[0]?.id) {
     throw new Error(`未找到已存在账号：platformId=${platformId} handle=${handle}`);
   }
-  return existing[0].id;
+  return retryExisting[0].id;
 }

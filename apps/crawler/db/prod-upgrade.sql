@@ -261,6 +261,14 @@ comment on column scrape_tasks.schedule_run_date is '周期计划自动触发的
 comment on index idx_scrape_tasks_schedule is '按周期计划查询已生成的任务';
 comment on index uq_scrape_tasks_schedule_day_platform is '同一周期计划在同一业务日、同一平台只生成一条自动任务';
 
+alter table social_accounts
+  add column if not exists canonical_url text;
+create unique index if not exists uq_social_accounts_platform_canonical_url
+  on social_accounts (platform_id, canonical_url)
+  where canonical_url is not null;
+comment on column social_accounts.canonical_url is '规范化后的主页唯一标识（仅 Facebook profile.php 保留 id 参数，其余为纯路径，除 YouTube /channel/UC... 外统一小写）';
+comment on index uq_social_accounts_platform_canonical_url is '同一平台下同一规范化主页链接只对应唯一账号';
+
 commit;
 
 -- ============================================================

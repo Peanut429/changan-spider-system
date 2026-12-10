@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { CircleAlert, FileSpreadsheet, LoaderCircle, Upload, UploadCloud, X } from 'lucide-react'
 
 import { toast } from 'sonner'
+import { normalizeAccountUrl } from '@changan/db/account-url'
 
 import { importAccounts } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
@@ -126,26 +127,11 @@ function platformCode(value: string): string {
     x: 'x', twitter: 'x',
     instagram: 'instagram', ig: 'instagram', ins: 'instagram',
     facebook: 'facebook', fb: 'facebook',
-    tiktok: 'tiktok', tt: 'tiktok', '抖音': 'tiktok',
+    tiktok: 'tiktok', tictok: 'tiktok', tt: 'tiktok', '抖音': 'tiktok',
     linkedin: 'linkedin', li: 'linkedin', '领英': 'linkedin',
     '推特': 'x', '脸书': 'facebook', '照片墙': 'instagram',
   }
   return map[raw] || ''
-}
-
-function platformFromUrl(url: string): string {
-  try {
-    const host = new URL(url).hostname.replace(/^www\./i, '').toLowerCase()
-    if (host.includes('youtube.com') || host.includes('youtu.be')) return 'youtube'
-    if (host === 'x.com' || host.includes('twitter.com')) return 'x'
-    if (host.includes('instagram.com')) return 'instagram'
-    if (host.includes('facebook.com')) return 'facebook'
-    if (host.includes('tiktok.com')) return 'tiktok'
-    if (host.includes('linkedin.com')) return 'linkedin'
-  } catch {
-    return ''
-  }
-  return ''
 }
 
 function platformLabel(value: string): string {
@@ -155,224 +141,31 @@ function platformLabel(value: string): string {
     x: 'X', twitter: 'X',
     instagram: 'Instagram', ig: 'Instagram', ins: 'Instagram',
     facebook: 'Facebook', fb: 'Facebook',
-    tiktok: 'TikTok', tt: 'TikTok', '抖音': 'TikTok',
+    tiktok: 'TikTok', tictok: 'TikTok', tt: 'TikTok', '抖音': 'TikTok',
     linkedin: 'LinkedIn', li: 'LinkedIn',
   }
   return map[raw] || value.trim()
 }
 
-function handleFromUrl(url: string, platform: string): string {
-  try {
-    const parsed = new URL(url)
-    const parts = parsed.pathname.split('/').filter(Boolean).map((part) => {
-      try { return decodeURIComponent(part) } catch { return part }
-    })
-    if (!parts.length) return ''
-    if (platform === 'youtube') {
-      if (parts[0].startsWith('@')) return parts[0]
-      if (parts[0] === 'channel' || parts[0] === 'c') return parts[1] ? `@${parts[1]}` : ''
-      return parts[0]
-    }
-    if (platform === 'tiktok') {
-      return parts.find((part) => part.startsWith('@')) || parts[0] || ''
-    }
-    if (platform === 'linkedin') {
-      if (parts[0] === 'company' && parts[1]) return parts[1]
-      if (parts[0] === 'in' && parts[1]) return parts[1]
-      return parts[0] || ''
-    }
-    if (platform === 'facebook') {
-      if (parts[0] === 'profile.php') return parsed.searchParams.get('id') || 'profile.php'
-      if (parts[0] === 'p' && parts[1]) return parts[1]
-      if (parts[0] === 'people' && parts[2]) return parts[2]
-    }
-    if (parts[0] === 'p' || parts[0] === 'reel' || parts[0] === 'reels' || parts[0] === 'stories') {
-      return ''
-    }
-    return parts[0]
-  } catch {
-    return ''
-  }
-}
-
-type LinkStatus = 'ok' | 'warning' | 'invalid'
-
-const PLATFORM_HOSTS: Record<string, string[]> = {
-  youtube: ['youtube.com', 'www.youtube.com'],
-  instagram: ['instagram.com', 'www.instagram.com'],
-  x: ['x.com', 'www.x.com'],
-  facebook: ['facebook.com', 'www.facebook.com'],
-  tiktok: ['tiktok.com', 'www.tiktok.com'],
-  linkedin: ['linkedin.com', 'www.linkedin.com'],
-}
-
-const PLATFORM_LABEL: Record<string, string> = {
-  youtube: 'YouTube',
-  instagram: 'Instagram',
-  x: 'X',
-  facebook: 'Facebook',
-  tiktok: 'TikTok',
-  linkedin: 'LinkedIn',
-}
-
-function isReservedPath(platform: string, path: string): boolean {
-  const first = path.split('/').filter(Boolean)[0]?.toLowerCase() || ''
-  const reserved: Record<string, string[]> = {
-    instagram: ['p', 'reel', 'reels', 'stories', 'explore', 'share', 'accounts', 'direct'],
-    x: ['i', 'home', 'search', 'intent', 'share', 'hashtag', 'login'],
-    facebook: ['share', 'reel', 'reels', 'watch', 'groups', 'events', 'login', 'marketplace', 'photo'],
-    linkedin: ['feed', 'posts', 'share', 'login', 'jobs'],
-  }
-  return (reserved[platform] || []).includes(first)
-}
-
-function pathMatches(platform: string, url: URL): boolean {
-  const path = url.pathname.replace(/\/+$/, '') || '/'
-  if (platform === 'youtube') {
-    return /^\/@[^/]+$/.test(path) || /^\/(channel|c|user)\/[^/]+$/.test(path)
-  }
-  if (platform === 'instagram') {
-    return /^\/[^/]+$/.test(path) && !isReservedPath(platform, path)
-  }
-  if (platform === 'x') {
-    return /^\/[A-Za-z0-9_]{1,15}$/.test(path) && !isReservedPath(platform, path)
-  }
-  if (platform === 'facebook') {
-    if (path === '/profile.php') return Boolean(url.searchParams.get('id'))
-    if (/^\/p\/[^/]+$/.test(path)) return true
-    if (/^\/people\/[^/]+\/[^/]+$/.test(path)) return true
-    return /^\/[^/]+$/.test(path) && !isReservedPath(platform, path)
-  }
-  if (platform === 'tiktok') {
-    return /^\/@[^/]+$/.test(path)
-  }
-  if (platform === 'linkedin') {
-    return /^\/company\/[^/]+(?:\/posts)?$/.test(path) || /^\/in\/[^/]+$/.test(path)
-  }
-  return false
-}
-
-function validateLink(raw: string, platform: string): {
-  url: string
-  platform: string
-  status: LinkStatus
-  message: string
-} {
-  const value = raw.trim()
-  if (!value) return { url: '', platform, status: 'invalid', message: '缺少账号链接' }
-  const withProtocol = /^https?:\/\//i.test(value) ? value : `https://${value}`
-  let parsed: URL
-  try {
-    parsed = new URL(withProtocol)
-  } catch {
-    return { url: value, platform, status: 'invalid', message: '链接格式无效' }
-  }
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    return { url: value, platform, status: 'invalid', message: '链接必须是 http/https' }
-  }
-
-  parsed.hash = ''
-  const urlPlatform = platformFromUrl(parsed.toString())
-  const resolvedPlatform = platform || urlPlatform
-  if (!resolvedPlatform) {
-    return { url: parsed.toString(), platform: '', status: 'invalid', message: '无法从链接识别平台' }
-  }
-  if (platform && urlPlatform && platform !== urlPlatform) {
-    return {
-      url: parsed.toString(),
-      platform,
-      status: 'invalid',
-      message: `链接域名属于 ${PLATFORM_LABEL[urlPlatform] || urlPlatform}，与平台不一致`,
-    }
-  }
-
-  const host = parsed.hostname.toLowerCase()
-  if (resolvedPlatform === 'linkedin') {
-    const linkedinHost = host === 'linkedin.com' || host === 'www.linkedin.com' || /^[a-z]{2}\.linkedin\.com$/i.test(host)
-    if (!linkedinHost) {
-      return {
-        url: parsed.toString(),
-        platform: resolvedPlatform,
-        status: 'invalid',
-        message: '不是 LinkedIn 的标准域名',
-      }
-    }
-    // 地区域名统一成 www，避免同一账号出现多种主机名。
-    if (host !== 'www.linkedin.com') parsed.hostname = 'www.linkedin.com'
-  } else if (!(PLATFORM_HOSTS[resolvedPlatform] || []).includes(host)) {
-    return {
-      url: parsed.toString(),
-      platform: resolvedPlatform,
-      status: 'invalid',
-      message: `不是 ${PLATFORM_LABEL[resolvedPlatform] || resolvedPlatform} 的标准域名`,
-    }
-  }
-
-  let cleaned = false
-  if (resolvedPlatform === 'facebook' && parsed.pathname === '/profile.php') {
-    const id = parsed.searchParams.get('id')
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (key !== 'id') { parsed.searchParams.delete(key); cleaned = true }
-    }
-    if (!id) {
-      return { url: parsed.toString(), platform: resolvedPlatform, status: 'invalid', message: 'Facebook 主页缺少 id' }
-    }
-  } else {
-    for (const key of [...parsed.searchParams.keys()]) {
-      parsed.searchParams.delete(key)
-      cleaned = true
-    }
-  }
-
-  // LinkedIn 的 /about、/home、/posts 等只是主页下的 tab，统一回主页。
-  if (resolvedPlatform === 'linkedin') {
-    const company = parsed.pathname.match(/^\/company\/([^/]+)(?:\/.*)?$/)
-    const person = parsed.pathname.match(/^\/in\/([^/]+)(?:\/.*)?$/)
-    if (company) parsed.pathname = `/company/${company[1]}/`
-    else if (person) parsed.pathname = `/in/${person[1]}/`
-  }
-
-  if (!pathMatches(resolvedPlatform, parsed)) {
-    return {
-      url: parsed.toString(),
-      platform: resolvedPlatform,
-      status: 'invalid',
-      message: '不是标准账号主页链接（可能是分享链接、帖子链接或短链）',
-    }
-  }
-
-  const handle = handleFromUrl(parsed.toString(), resolvedPlatform)
-  if (!handle) {
-    return { url: parsed.toString(), platform: resolvedPlatform, status: 'invalid', message: '无法从链接提取账号标识' }
-  }
-
-  return {
-    url: parsed.toString(),
-    platform: resolvedPlatform,
-    status: cleaned ? 'warning' : 'ok',
-    message: cleaned ? '已清理链接中的跟踪参数' : '',
-  }
-}
-
 function normalizeRow(row: string[], mapping: Mapping, rawAccount = '') {
   const issues: string[] = []
   const rawPlatform = platformCode(cell(row, mapping.platform))
-  const link = validateLink(cell(row, mapping.profileUrl), rawPlatform)
+  const link = normalizeAccountUrl(cell(row, mapping.profileUrl), rawPlatform || undefined)
   const platform = rawPlatform || link.platform
   // 链接不合格时不从路径里硬猜账号标识：/share/xxx、/add/xxx 会猜出 share、add 这种假账号。
-  const handle = link.status === 'invalid' || !link.url ? '' : handleFromUrl(link.url, platform)
+  const handle = link.ok ? link.handle : ''
 
   if (!platform) issues.push('缺少平台')
-  if (link.status === 'invalid') issues.push(link.message)
-  if (!handle && link.status !== 'invalid') issues.push('无法从链接提取账号标识')
+  if (!link.ok) issues.push(link.message)
+  if (!handle && link.ok) issues.push('无法从链接提取账号标识')
 
   return {
     platform,
     platformText: platform ? platformLabel(platform) : '',
     handle,
     rawAccount,
-    displayName: '',
-    profileUrl: link.url,
+    displayName: rawAccount && rawAccount.toLowerCase() !== handle.toLowerCase() ? rawAccount : '',
+    profileUrl: link.profileUrl,
     accountType: '',
     active: true,
     issues,

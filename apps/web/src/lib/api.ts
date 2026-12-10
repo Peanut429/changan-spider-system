@@ -1,6 +1,7 @@
 import type {
   Account,
   AccountInput,
+  AccountMergeResult,
   AccountSaveResult,
   AccountListResponse,
   AccountTypesResponse,
@@ -25,6 +26,22 @@ import type {
 // 部署在子路径时（BASE_PATH=/changan-data），接口也要带前缀
 const base = import.meta.env.BASE_URL.replace(/\/$/, '')
 
+export class ApiError extends Error {
+  status: number
+  code?: string
+  data?: Record<string, unknown>
+  constructor(message: string, status: number, body?: unknown) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    if (body && typeof body === 'object') {
+      const record = body as Record<string, unknown>
+      if (typeof record.code === 'string') this.code = record.code
+      this.data = record
+    }
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${base}${path}`, {
     ...init,
@@ -44,7 +61,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const message = body && typeof body === 'object' && 'error' in body
       ? String((body as { error: unknown }).error)
       : `请求失败（HTTP ${response.status}）`
-    throw new Error(message)
+    throw new ApiError(message, response.status, body)
   }
   return body as T
 }
@@ -108,6 +125,13 @@ export function createAccount(input: AccountInput) {
 export function updateAccount(id: string, input: AccountInput) {
   return request<{ account: Account }>(`/api/accounts/${encodeURIComponent(id)}`, {
     method: 'PUT',
+    body: JSON.stringify(input),
+  })
+}
+
+export function mergeAccount(sourceId: string, input: { targetAccountId: string; accountTypes?: string[] }) {
+  return request<AccountMergeResult>(`/api/accounts/${encodeURIComponent(sourceId)}/merge`, {
+    method: 'POST',
     body: JSON.stringify(input),
   })
 }

@@ -2,6 +2,11 @@
 
 ## 当前进度
 
+- 2026-12-09 账号主页链接唯一化改造 + 生产库存量数据安全清洗：
+  - 新增共用规范化模块 `packages/db/src/account-url.ts`（`normalizeAccountUrl`）：仅 Facebook `/profile.php?id=...` 保留 `id` 参数，其余平台全部剥离 query 与子 tab（如 LinkedIn `/posts/?feedView=all`、TikTok `?lang=en`），除 YouTube `/channel/UC...` 区分大小写外统一小写，`handle` 由规范化链接唯一推导。
+  - `social_accounts` 新增 `canonical_url` 列与唯一索引 `uq_social_accounts_platform_canonical_url(platform_id, canonical_url)`（保留原 `(platform_id, handle)` 索引，向后兼容线上未更新的旧爬虫）。
+  - 生产库先在 RDS 库内建立备份 schema `backup_20261209`（含 `rollback.sql` 与 650 任务清洗前后基线，脚本见 `.backfill/2026-12-09-account-url-dedup/`），单事务合并 126 组重复账号（690 → 561）、合并 4,032 对重复帖子（51,116 → 47,084）、规范化 561 条链接与 handle；647/650 个历史任务覆盖率与帖子数 0 差异（仅 3 个 `中南美-月报` LinkedIn 任务反映 `changan-el-salvador-8826543aa` 合并启用变化，帖子数完全一致），0 新增孤儿记录、0 行指标丢失。
+  - 前后端改造：`api.server.ts` 导入/新建/编辑全部按 `canonical_url` 判重，新增 `POST /api/accounts/:id/merge` 一键合并接口；`account-dialog.tsx` 自动规范化 URL 并推导只读 `handle`，编辑冲突时展示冲突账号分组并提供一键合并；`excel-import-preview.tsx` 复用共用规范化模块并补上 `TicTok` 拼写映射；`apps/crawler/src/db/repositories/accounts.ts` 同步写入 `canonical_url`。
 - 2026-12-08 远程服务器还在跑旧代码，今天的任务（`metric_day_key=20261208`）粉丝数又是空的，已按同一套流程回填 18 行：`.backfill/2026-12-08-youtube-followers/`（`metrics-before.csv` / `update.sql` / `rollback.sql`）。
 - 2026-12-07 YouTube 粉丝数恢复（`apps/crawler/src/platforms/youtube/http.ts`）：
   - 起因：YouTube 从 12-04 起灰度把频道头的「订阅者/视频」文案换成内联图标，可见文本只剩数字（`"3.7万312"`），完整文案只留在 `accessibilityLabel`（`"3.7万位订阅者、312 个视频"`）。代码只读 `part.text.content`，正则要求出现 subscribers/videos 字样 → `followersText` 恒为空且不报错。

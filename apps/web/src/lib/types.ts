@@ -296,6 +296,21 @@ export type AccountSaveResult = Account & {
   existingProfileUrl?: string | null
 }
 
+export type AccountConflictInfo = {
+  id: string
+  handle: string
+  displayName: string | null
+  profileUrl: string
+  active: boolean
+  accountTypes: string[]
+  contentCount: number
+}
+
+export type AccountMergeResult = {
+  account: AccountSaveResult
+  deletedSourceId: string
+}
+
 export type CreateTaskInput = {
   platformId: string
   accountType: string
