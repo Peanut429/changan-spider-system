@@ -1,35 +1,34 @@
-import { assertPublishTime } from "../publish-time.ts";
-import { nowInDisplayTimeZone } from "../../core/time.ts";
-import { truncateText } from "../../core/strings.ts";
-import { pageFetch } from "../../core/page-http.ts";
 import { FatalPlatformError } from "../errors.ts";
 import type { AccountContext, AccountScrapeResult, PlatformScraper } from "../types.ts";
+import {
+  extractForwardedHeaders,
+  hasRequiredAuthHeaders,
+  toContentRow,
+  type TimelineSession,
+  type TimelineTemplate,
+  type XArgs,
+} from "./shared.ts";
+import {
+  createLegacySession,
+  extractLegacyInstructions,
+  isLegacyGraphqlUrl,
+} from "./legacy.ts";
+import {
+  buildRelayTimelineUrl,
+  captureRelayTemplateByScroll,
+  createRelaySession,
+  extractRelayInstructions,
+  extractRelaySsrTimeline,
+  isRelayGraphqlUrl,
+  type RelaySsrTimeline,
+} from "./relay.ts";
 
-const FORWARDED_HEADERS = [
-  "authorization",
-  "x-csrf-token",
-  "x-twitter-active-user",
-  "x-twitter-auth-type",
-  "x-twitter-client-language",
-  "x-client-transaction-id",
-  "content-type",
-  "accept",
-];
-
-type XArgs = {
-  sinceTime: number | null;
-  untilTime: number | null;
-  limit: number;
-  waitTimeoutMs: number;
-  requireLogin: boolean;
-};
-
-function isFatalAccountError(error) {
+function isFatalAccountError(error: any) {
   const message = String(error?.message || error || "");
   return /未登录|登录 X|无法连接到 Chrome/i.test(message);
 }
 
-async function assertLoggedIn(page) {
+async function assertLoggedIn(page: any) {
   const state = await page.evaluate(() => {
     const body = document.body?.innerText || "";
     const loginForm = !!document.querySelector('input[name="text"], input[name="password"], a[href="/login"], a[href*="/i/flow/login"]');
@@ -46,13 +45,13 @@ async function assertLoggedIn(page) {
   }
 }
 
-// 账号资料沿用 x.ts 的 DOM 读取方式（JSON-LD + 页面文本），保证账号指标口径不变。
-async function collectProfile(page, source) {
-  return page.evaluate((fallbackAccount) => {
-    function text(el) {
-      return (el?.innerText || el?.textContent || "").replace(/\s+/g, " ").trim();
+// 账号资料兼容旧版（JSON-LD + UserName）与新版 Relay（main h1 + 关注/粉丝链接 + 页面文本）。
+async function collectProfile(page: any, source: { account: string }) {
+  return page.evaluate((fallbackAccount: string) => {
+    function text(el: Element | null) {
+      return ((el as HTMLElement)?.innerText || el?.textContent || "").replace(/\s+/g, " ").trim();
     }
-    function asArray(value) {
+    function asArray(value: any) {
       if (Array.isArray(value)) return value;
       return value == null ? [] : [value];
     }
@@ -63,8 +62,8 @@ async function collectProfile(page, source) {
           const json = JSON.parse(script.textContent || "{}");
           const entity = json.mainEntity || json;
           const stats = asArray(entity.interactionStatistic);
-          const pickCount = (typePattern, namePattern) => {
-            const stat = stats.find((item) => {
+          const pickCount = (typePattern: RegExp, namePattern: RegExp) => {
+            const stat = stats.find((item: any) => {
               const type = String(item?.interactionType || "");
               const name = String(item?.name || "");
               return typePattern.test(type) || namePattern.test(name);
@@ -88,200 +87,254 @@ async function collectProfile(page, source) {
       }
       return null;
     }
-    function pickNumberWithLabel(rootText, labelPattern) {
+    function pickNumberWithLabel(rootText: string, labelPattern: RegExp) {
       const label = labelPattern.source;
       const before = new RegExp(`([\\d.,]+\\s*[KMBkmb万千亿]?)\\s*(?:${label})`, "i").exec(rootText);
-      if (before) return before[1];
+      if (before) return before[1].trim();
       const after = new RegExp(`(?:${label})\\s*([\\d.,]+\\s*[KMBkmb万千亿]?)`, "i").exec(rootText);
-      if (after) return after[1];
+      if (after) return after[1].trim();
       return "";
     }
-    const header = document.querySelector('[data-testid="UserName"]')?.closest("div") || document.querySelector("main");
+    const header = document.querySelector('[data-testid="UserName"]')?.closest("div")
+      || document.querySelector("main h1")?.closest("div")
+      || document.querySelector("main");
     const mainText = text(document.querySelector("main"));
-    const title = text(document.querySelector('[data-testid="UserName"]')) || text(document.querySelector("main h2")) || fallbackAccount;
+    const title = text(document.querySelector('[data-testid="UserName"]'))
+      || text(document.querySelector("main h1"))
+      || text(document.querySelector("main h2"))
+      || fallbackAccount;
+    const followersLinkText = text(
+      document.querySelector('main a[href$="/verified_followers"], main a[href$="/followers"]'),
+    );
+    const followingLinkText = text(document.querySelector('main a[href$="/following"]'));
     const schema = parseProfileSchema();
     return {
       account: fallbackAccount,
       displayName: schema?.displayName || title.split("@")[0].trim() || fallbackAccount,
       profileUrl: schema?.profileUrl || location.href,
-      followersText: schema?.followersText || pickNumberWithLabel(mainText, /Followers|粉丝|关注者/),
-      followingText: schema?.followingText || pickNumberWithLabel(mainText, /Following|正在关注|关注/),
+      followersText: schema?.followersText
+        || pickNumberWithLabel(followersLinkText, /Followers|粉丝|关注者/)
+        || pickNumberWithLabel(mainText, /Followers|粉丝|关注者/),
+      followingText: schema?.followingText
+        || pickNumberWithLabel(followingLinkText, /Following|正在关注|关注/)
+        || pickNumberWithLabel(mainText, /Following|正在关注|关注/),
       pageTitle: document.title,
       rawHeaderText: text(header).slice(0, 1200).replace(/[\uD800-\uDBFF]$/, "") || mainText.slice(0, 1200).replace(/[\uD800-\uDBFF]$/, ""),
     };
   }, source.account);
 }
 
-// 先挂监听再导航：避免页面在监听挂上之前就发出时间线请求（会等成超时）。
-// operation 名 / hash / features / 请求头都取自页面自己发出的那次真实请求。
-async function captureTimelineTemplate(page, timeoutMs, navigate) {
-  let captured = null;
-  let failure = null;
-  const handler = async (response) => {
-    if (captured || failure) return;
+/**
+ * 先挂监听再导航，自动识别当前账号页面处于哪种 X 前端模式：
+ *   1) legacy：旧版 SPA，页面加载时直接发出 /i/api/graphql/.../UserTweets
+ *   2) relay：新版 React Streaming SSR + Relay，首屏内嵌在 HTML 中，接口走 api.x.com/graphql/...
+ */
+async function detectAndInitTimelineSession(
+  page: any,
+  timeoutMs: number,
+  navigate: () => Promise<void>,
+): Promise<TimelineSession> {
+  let legacyTemplate: TimelineTemplate | null = null;
+  let relaySsr: RelaySsrTimeline | null = null;
+  let relayAuthHeaders: Record<string, string> | null = null;
+  let relayLiveTemplate: TimelineTemplate | null = null;
+  let relayLiveInstructions: any[] | null = null;
+  let failure: Error | null = null;
+
+  const handler = async (response: any) => {
+    if (legacyTemplate || relayLiveTemplate || failure) return;
     const url = response.url();
-    if (!url.includes("/i/api/graphql/")) return;
-    let body;
-    try {
-      body = await response.json();
-    } catch {
+
+    // 1. 旧版 SPA：/i/api/graphql/
+    if (isLegacyGraphqlUrl(url)) {
+      let body: any;
+      try {
+        body = await response.json();
+      } catch {
+        return;
+      }
+      if (!extractLegacyInstructions(body)) return;
+      const headers = extractForwardedHeaders(await response.request().allHeaders());
+      if (!hasRequiredAuthHeaders(headers)) {
+        failure = new Error(`旧版时间线接口请求头不完整（缺少 authorization 或 x-csrf-token）：${Object.keys(headers).join(", ")}`);
+        return;
+      }
+      legacyTemplate = { url, headers };
       return;
     }
-    const instructions = body?.data?.user?.result?.timeline?.timeline?.instructions;
-    if (!Array.isArray(instructions)) return;
-    const allHeaders = await response.request().allHeaders();
-    const headers: Record<string, string> = {};
-    for (const [key, value] of Object.entries(allHeaders)) {
-      if (FORWARDED_HEADERS.includes(key.toLowerCase())) headers[key] = String(value);
-    }
-    if (!headers.authorization || !headers["x-csrf-token"]) {
-      failure = new Error(`时间线接口请求头不完整（缺少 authorization 或 x-csrf-token）：${Object.keys(headers).join(", ")}`);
+
+    // 2. 新版 Relay：主文档 HTML 流式 SSR 内嵌了第 1 页时间线与 queryHash/variables
+    const req = response.request();
+    if (!relaySsr && req.resourceType() === "document" && response.status() === 200) {
+      const contentType = String(response.headers()?.["content-type"] || "").toLowerCase();
+      if (contentType.includes("text/html")) {
+        try {
+          const html = await response.text();
+          const parsed = extractRelaySsrTimeline(html);
+          if (parsed) relaySsr = parsed;
+        } catch {
+          // 忽略主文档读取异常，后续仍有 live/scroll 兜底
+        }
+      }
       return;
     }
-    captured = { url, headers };
+
+    // 3. 新版 Relay：api.x.com/graphql/（任意请求都携带可用于翻页的授权头；若是时间线请求则直接捕获）
+    if (isRelayGraphqlUrl(url)) {
+      if (req.method() === "OPTIONS") return;
+      const headers = extractForwardedHeaders(await req.allHeaders());
+      if (
+        hasRequiredAuthHeaders(headers)
+        && (!relayAuthHeaders || (!relayAuthHeaders["x-client-transaction-id"] && headers["x-client-transaction-id"]))
+      ) {
+        relayAuthHeaders = headers;
+      }
+      let body: any;
+      try {
+        body = await response.json();
+      } catch {
+        return;
+      }
+      const instructions = extractRelayInstructions(body);
+      if (!instructions) return;
+      if (!hasRequiredAuthHeaders(headers)) {
+        failure = new Error(`新版时间线接口请求头不完整（缺少 authorization 或 x-csrf-token）：${Object.keys(headers).join(", ")}`);
+        return;
+      }
+      relayLiveTemplate = { url, headers };
+      relayLiveInstructions = instructions;
+    }
   };
+
+  let navigatedAt = 0;
+  let relayDomDetected = false;
+  const ssrHeaderGraceMs = Math.min(5000, timeoutMs);
+  const domFallbackAfterMs = Math.min(6000, Math.floor(timeoutMs / 2));
 
   page.on("response", handler);
   try {
     await navigate();
-    const deadline = Date.now() + timeoutMs;
-    while (!captured && !failure && Date.now() < deadline) {
+    navigatedAt = Date.now();
+    const deadline = navigatedAt + timeoutMs;
+
+    while (!failure && Date.now() < deadline) {
+      if (legacyTemplate) {
+        return createLegacySession(page, legacyTemplate);
+      }
+      if (relayLiveTemplate && relayLiveInstructions) {
+        return createRelaySession({
+          page,
+          initialInstructions: relayLiveInstructions,
+          template: relayLiveTemplate,
+          waitTimeoutMs: timeoutMs,
+        });
+      }
+      if (relaySsr && relayAuthHeaders) {
+        const template: TimelineTemplate | null = relaySsr.queryHash && relaySsr.variables
+          ? {
+              url: buildRelayTimelineUrl(relaySsr.queryHash, relaySsr.variables, relaySsr.operationName),
+              headers: relayAuthHeaders,
+            }
+          : null;
+        return createRelaySession({
+          page,
+          initialInstructions: relaySsr.instructions,
+          template,
+          operationName: relaySsr.operationName,
+          waitTimeoutMs: timeoutMs,
+        });
+      }
+
+      // 若已从 SSR 拿到首屏，但等了一会儿仍没出现其它 api.x.com/graphql 请求头，
+      // 也直接进入 relay 模式（第 1 页已有数据，仅在真需要翻第 2 页时才滚动捕获模板）。
+      if (relaySsr && Date.now() - navigatedAt >= ssrHeaderGraceMs) {
+        return createRelaySession({
+          page,
+          initialInstructions: relaySsr.instructions,
+          template: null,
+          operationName: relaySsr.operationName,
+          waitTimeoutMs: timeoutMs,
+        });
+      }
+
+      // 没拿到 SSR 也还没等到 legacy 请求时，检测 DOM 是否已命中新版 Relay（window.__INITIAL_DATA__）
+      if (!relayDomDetected && Date.now() - navigatedAt >= domFallbackAfterMs) {
+        relayDomDetected = await page.evaluate(() => Boolean((window as any).__INITIAL_DATA__)).catch(() => false);
+        if (relayDomDetected) {
+          break;
+        }
+      }
+
       await page.waitForTimeout(300);
     }
   } finally {
     page.off("response", handler);
   }
+
   if (failure) throw failure;
-  if (!captured) {
-    throw new Error(`等待 X 个人主页时间线接口响应超时（${timeoutMs}ms）：${page.url()}`);
-  }
-  return captured;
-}
 
-function tweetFromItemContent(itemContent) {
-  const result = itemContent?.tweet_results?.result;
-  if (!result || result.__typename !== "Tweet") return null;
-  const source = result.retweeted_status_result?.result || result;
-  const legacy = source.legacy || {};
-  if (!legacy.id_str) return null;
-  const screenName = source.core?.user_results?.result?.core?.screen_name || "";
-  // created_at 缺失时 Date.parse 是 NaN，后面 toISOString() 会抛一个看不懂的 RangeError，
-  // 这里提前判掉，把原始 legacy 打进日志。
-  assertPublishTime({
-    platform: "x",
-    account: screenName,
-    kind: "帖子",
-    url: `https://x.com/${screenName}/status/${legacy.id_str}`,
-    publishTime: legacy.created_at ? Date.parse(legacy.created_at) : NaN,
-    source: legacy,
-  });
-  return {
-    id: legacy.id_str,
-    createdAt: legacy.created_at,
-    ts: Date.parse(legacy.created_at),
-    screenName,
-    isRetweet: !!result.retweeted_status_result,
-    isQuote: !!legacy.is_quote_status,
-    mediaType: legacy.extended_entities?.media?.[0]?.type || legacy.entities?.media?.[0]?.type || "",
-    text: String(source.note_tweet?.note_tweet_results?.result?.text || legacy.full_text || "").replace(/\s+/g, " ").trim(),
-    likeText: String(legacy.favorite_count ?? ""),
-    commentText: String(legacy.reply_count ?? ""),
-    shareText: String(legacy.retweet_count ?? ""),
-    collectText: String(legacy.bookmark_count ?? ""),
-    readText: source.views?.count ? String(source.views.count) : "",
-  };
-}
-
-function parseTimelineInstructions(instructions) {
-  const tweets = [];
-  let bottomCursor = null;
-  const cursors = [];
-  const pushContent = (content, isPinned) => {
-    if (content?.cursorType) cursors.push(content.cursorType);
-    if (content?.cursorType === "Bottom") bottomCursor = content.value;
-    const top = tweetFromItemContent(content?.itemContent);
-    if (top) tweets.push({ ...top, isPinned: !!isPinned });
-    for (const item of content?.items || []) {
-      const tweet = tweetFromItemContent(item?.item?.itemContent);
-      if (tweet) tweets.push({ ...tweet, isPinned: false });
-    }
-  };
-  for (const instruction of instructions || []) {
-    if (instruction.type === "TimelineAddToModule") {
-      for (const item of instruction.moduleItems || []) {
-        const tweet = tweetFromItemContent(item?.item?.itemContent);
-        if (tweet) tweets.push({ ...tweet, isPinned: false });
+  // DOM 明确是新版 Relay 但主文档未捕获到 SSR（例如缓存响应或客户端跳转）：
+  // 先尝试拉取一次当前主页 HTML 提 SSR 首屏，拿不到再滚动捕获实时翻页接口。
+  if (relayDomDetected) {
+    const html = await page.evaluate(async () => {
+      try {
+        const res = await fetch(location.href, { credentials: "include" });
+        return res.ok ? await res.text() : "";
+      } catch {
+        return "";
       }
+    }).catch(() => "");
+    const fetchedSsr = html ? extractRelaySsrTimeline(html) : null;
+    if (fetchedSsr) {
+      const template: TimelineTemplate | null = fetchedSsr.queryHash && fetchedSsr.variables && relayAuthHeaders
+        ? {
+            url: buildRelayTimelineUrl(fetchedSsr.queryHash, fetchedSsr.variables, fetchedSsr.operationName),
+            headers: relayAuthHeaders,
+          }
+        : null;
+      return createRelaySession({
+        page,
+        initialInstructions: fetchedSsr.instructions,
+        template,
+        operationName: fetchedSsr.operationName,
+        waitTimeoutMs: timeoutMs,
+      });
     }
-    // TimelinePinEntry 用单数 entry 承载置顶帖，其余时间线用 entries 数组。
-    if (instruction.entry) pushContent(instruction.entry.content, true);
-    for (const entry of instruction.entries || []) pushContent(entry.content, false);
+
+    const remaining = Math.max(10000, timeoutMs - (Date.now() - navigatedAt));
+    const captured = await captureRelayTemplateByScroll(page, remaining);
+    return createRelaySession({
+      page,
+      initialInstructions: null,
+      template: captured.template,
+      waitTimeoutMs: timeoutMs,
+    });
   }
-  return { tweets, bottomCursor, cursors };
+
+  throw new Error(`等待 X 个人主页时间线接口响应超时（${timeoutMs}ms）：${page.url()}`);
 }
 
-async function fetchTimelinePage(page, template, cursor) {
-  const base = new URL(template.url);
-  const variables = JSON.parse(base.searchParams.get("variables") || "{}");
-  if (cursor) variables.cursor = cursor;
-  else delete variables.cursor;
-  base.searchParams.set("variables", JSON.stringify(variables));
-
-  const response = await pageFetch(page, base.toString(), { headers: template.headers });
-
-  if (response.status !== 200) {
-    throw new Error(`X 时间线接口返回 HTTP ${response.status}：${truncateText(response.text, 300)}`);
-  }
-  let body;
-  try {
-    body = JSON.parse(response.text);
-  } catch (error) {
-    throw new Error(`X 时间线接口响应不是 JSON：${truncateText(response.text, 300)}`);
-  }
-  const instructions = body?.data?.user?.result?.timeline?.timeline?.instructions;
-  if (!Array.isArray(instructions)) {
-    throw new Error(`X 时间线接口响应结构不含 timeline instructions：${truncateText(JSON.stringify(body), 300)}`);
-  }
-  return parseTimelineInstructions(instructions);
-}
-
-function toContentRow(tweet, account, index) {
-  const type = tweet.isRetweet ? "转帖" : tweet.mediaType === "video" || tweet.mediaType === "animated_gif" ? "视频" : tweet.mediaType === "photo" ? "图片帖" : "帖子";
-  return {
-    account,
-    index,
-    type,
-    url: `https://x.com/${tweet.screenName}/status/${tweet.id}`,
-    tweetId: tweet.id,
-    authorHandle: tweet.screenName,
-    publishTime: new Date(tweet.ts).toISOString(),
-    publishTimePrecision: "second",
-    isPinned: !!tweet.isPinned,
-    isRetweet: tweet.isRetweet,
-    isQuote: tweet.isQuote,
-    exposureText: "",
-    readText: tweet.readText,
-    playText: "",
-    likeText: tweet.likeText,
-    commentText: tweet.commentText,
-    collectText: tweet.collectText,
-    shareText: tweet.shareText,
-    excerpt: tweet.text,
-    visibleText: tweet.text,
-    scrapedAt: nowInDisplayTimeZone(),
-    error: Number.isFinite(tweet.ts) ? "" : "未识别发布时间",
-  };
-}
-
-async function scrapeAccountTimeline({ page, account, args, timelineTemplate }) {
+async function scrapeAccountTimeline({
+  page,
+  account,
+  args,
+  session,
+}: {
+  page: any;
+  account: string;
+  args: XArgs;
+  session: TimelineSession;
+}) {
   const rows = [];
-  const seen = new Set();
-  let cursor = null;
+  const seen = new Set<string>();
+  let cursor: string | null = null;
   let pages = 0;
 
   while (true) {
     pages += 1;
-    const { tweets, bottomCursor, cursors } = await fetchTimelinePage(page, timelineTemplate, cursor);
+    const { tweets, bottomCursor, cursors } = pages === 1 && session.initialPage
+      ? session.initialPage
+      : await session.fetchPage(cursor);
     if (!tweets.length && !bottomCursor) {
       console.log(`账号 ${account} 第 ${pages} 页没有帖子且没有下一页 cursor，停止。`);
       break;
@@ -344,11 +397,11 @@ export function createXScraper(): PlatformScraper {
 
       console.log(`正在抓取账号：${source.account} ${source.link}`);
       try {
-        const timelineTemplate = await captureTimelineTemplate(ctx.page, args.waitTimeoutMs, async () => {
+        const session = await detectAndInitTimelineSession(ctx.page, args.waitTimeoutMs, async () => {
           await ctx.page.goto(source.link, { waitUntil: "domcontentloaded", timeout: 90000 });
           if (args.requireLogin) await assertLoggedIn(ctx.page);
         });
-        console.log(`已捕获时间线接口：${new URL(timelineTemplate.url).pathname.split("/").pop()}`);
+        console.log(`已识别 X 模式=${session.mode}，时间线接口=${session.operationName}${session.initialPage ? "（首屏来自 SSR）" : ""}`);
 
         const profile = await collectProfile(ctx.page, source);
         const accountRow = { ...profile, error: "" };
@@ -356,7 +409,7 @@ export function createXScraper(): PlatformScraper {
           page: ctx.page,
           account: source.account,
           args,
-          timelineTemplate,
+          session,
         });
         console.log(`账号 ${source.account} 检测完成：翻页 ${stats.pages} 页，周期内保留 ${stats.rows.length} 条。`);
         return { accountRow, contentRows: stats.rows };
