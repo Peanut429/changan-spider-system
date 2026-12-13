@@ -4,6 +4,7 @@ import {
   computeNextRunAtMs,
   computeScheduleWindow,
   dateKeyInTimeZone,
+  formatWindowSummary,
   normalizeScheduleRule,
   previewScheduleOccurrences,
 } from "@changan/db/schedule-calc";
@@ -172,4 +173,129 @@ test("normalizeScheduleRule：非法配置校验", () => {
     }),
     /固定起始日期/,
   );
+  assert.throws(
+    () => normalizeScheduleRule({
+      cadenceType: "daily",
+      cadenceConfig: { time: "09:00" },
+      windowMode: "fixed_start",
+      windowConfig: { startDate: "2026-01-01", endOffsetDays: 1 },
+    }),
+    /不能晚于触发当天/,
+  );
+  assert.throws(
+    () => normalizeScheduleRule({
+      cadenceType: "daily",
+      cadenceConfig: { time: "09:00" },
+      windowMode: "rolling_days",
+      windowConfig: { days: 7, endOffsetDays: -3651 },
+    }),
+    /不能早于触发前 3650 天/,
+  );
+  assert.throws(
+    () => normalizeScheduleRule({
+      cadenceType: "daily",
+      cadenceConfig: { time: "09:00" },
+      windowMode: "rolling_days",
+      windowConfig: { days: 7, endOffsetDays: -1.5 },
+    }),
+    /截止日期偏移/,
+  );
+});
+
+test("截止时间支持当天（至运行时间为止）与前 N 天", () => {
+  const runAtMs = Date.parse("2026-12-08T14:35:20.000+08:00");
+
+  // fixed_start + 当天：起始日等于当天时也有效，截止到实际运行时间
+  const fixedToday = computeScheduleWindow(
+    "2026-12-08",
+    "fixed_start",
+    { startDate: "2026-12-08", endOffsetDays: 0 },
+    "Asia/Shanghai",
+    { runAtMs },
+  );
+  assert.ok(fixedToday);
+  assert.equal(fixedToday.windowStart, "2026-12-08");
+  assert.equal(fixedToday.windowEnd, "2026-12-08");
+  assert.equal(fixedToday.windowStartTsMs, Date.parse("2026-12-08T00:00:00.000+08:00"));
+  assert.equal(fixedToday.windowEndTsMs, runAtMs);
+  assert.equal(fixedToday.endsAtRunTime, true);
+
+  // fixed_start + 前 3 天
+  const fixedMinus3 = computeScheduleWindow(
+    "2026-12-08",
+    "fixed_start",
+    { startDate: "2026-01-01", endOffsetDays: -3 },
+    "Asia/Shanghai",
+  );
+  assert.ok(fixedMinus3);
+  assert.equal(fixedMinus3.windowStart, "2026-01-01");
+  assert.equal(fixedMinus3.windowEnd, "2026-12-05");
+  assert.equal(fixedMinus3.windowEndTsMs, Date.parse("2026-12-05T23:59:59.999+08:00"));
+  assert.equal(fixedMinus3.endsAtRunTime, false);
+
+  // rolling_days + 当天：近 7 天含当天 [D-6, D]，截止到运行时间
+  const rollingToday = computeScheduleWindow(
+    "2026-12-08",
+    "rolling_days",
+    { days: 7, endOffsetDays: 0 },
+    "Asia/Shanghai",
+    { runAtMs },
+  );
+  assert.ok(rollingToday);
+  assert.equal(rollingToday.windowStart, "2026-12-02");
+  assert.equal(rollingToday.windowEnd, "2026-12-08");
+  assert.equal(rollingToday.windowEndTsMs, runAtMs);
+  assert.equal(rollingToday.endsAtRunTime, true);
+
+  // rolling_days + days=1 + 当天：仅抓取当天 00:00 至运行时间
+  const rollingOnlyToday = computeScheduleWindow(
+    "2026-12-08",
+    "rolling_days",
+    { days: 1, endOffsetDays: 0 },
+    "Asia/Shanghai",
+    { runAtMs },
+  );
+  assert.ok(rollingOnlyToday);
+  assert.equal(rollingOnlyToday.windowStart, "2026-12-08");
+  assert.equal(rollingOnlyToday.windowEnd, "2026-12-08");
+  assert.equal(rollingOnlyToday.windowEndTsMs, runAtMs);
+
+  // rolling_days + 前 2 天：近 7 天 [D-8, D-2]，完整 7 个自然日
+  const rollingMinus2 = computeScheduleWindow(
+    "2026-12-08",
+    "rolling_days",
+    { days: 7, endOffsetDays: -2 },
+    "Asia/Shanghai",
+  );
+  assert.ok(rollingMinus2);
+  assert.equal(rollingMinus2.windowStart, "2026-11-30");
+  assert.equal(rollingMinus2.windowEnd, "2026-12-06");
+  assert.equal(rollingMinus2.windowEndTsMs - rollingMinus2.windowStartTsMs + 1, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(rollingMinus2.endsAtRunTime, false);
+});
+
+test("previewScheduleOccurrences 与 formatWindowSummary：支持当天运行时间与前 N 天", () => {
+  const fromMs = Date.parse("2026-12-08T10:00:00+08:00");
+  const list = previewScheduleOccurrences(
+    {
+      timezone: "Asia/Shanghai",
+      cadenceType: "daily",
+      cadenceConfig: { time: "18:30" },
+      windowMode: "rolling_days",
+      windowConfig: { days: 7, endOffsetDays: 0 },
+    },
+    2,
+    fromMs,
+  );
+  assert.equal(list[0].runDate, "2026-12-08");
+  assert.equal(list[0].windowStart, "2026-12-02");
+  assert.equal(list[0].windowEnd, "2026-12-08");
+  assert.equal(list[0].windowEndTsMs, Date.parse("2026-12-08T18:30:00.000+08:00"));
+  assert.equal(list[0].endsAtRunTime, true);
+
+  assert.equal(formatWindowSummary("fixed_start", { startDate: "2026-01-01", endOffsetDays: 0 }), "2026-01-01 起至当天运行时间");
+  assert.equal(formatWindowSummary("fixed_start", { startDate: "2026-01-01" }), "2026-01-01 起至昨天");
+  assert.equal(formatWindowSummary("fixed_start", { startDate: "2026-01-01", endOffsetDays: -3 }), "2026-01-01 起至前 3 天");
+  assert.equal(formatWindowSummary("rolling_days", { days: 7, endOffsetDays: 0 }), "最近 7 天（至当天运行时间）");
+  assert.equal(formatWindowSummary("rolling_days", { days: 7, endOffsetDays: -2 }), "最近 7 天（至前 2 天）");
 });

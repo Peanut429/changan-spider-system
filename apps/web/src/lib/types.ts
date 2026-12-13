@@ -514,6 +514,7 @@ export type ScheduleCadenceConfig = {
 export type ScheduleWindowConfig = {
   startDate?: string
   days?: number
+  endOffsetDays?: number
 }
 
 export type TaskSchedule = {
@@ -535,6 +536,7 @@ export type TaskSchedule = {
   nextRunDate: string | null
   nextWindowStart: string | null
   nextWindowEnd: string | null
+  nextWindowEndsAtRunTime?: boolean
   lastTriggeredAt: string | null
   lastRunDate: string | null
   lastTaskCount: number
@@ -571,6 +573,8 @@ export type TriggerScheduleResponse = {
     runDate: string
     windowStart: string
     windowEnd: string
+    windowEndTsMs?: number
+    endsAtRunTime?: boolean
     taskIds: string[]
   }
   schedule: TaskSchedule

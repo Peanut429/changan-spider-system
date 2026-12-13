@@ -46,12 +46,14 @@ function scheduleDto(row: any, activeStats?: { platformCount: number; accountCou
   let nextRunDate: string | null = null;
   let nextWindowStart: string | null = null;
   let nextWindowEnd: string | null = null;
+  let nextWindowEndsAtRunTime = false;
   if (row.enabled && nextRunAtMs && Number.isFinite(nextRunAtMs)) {
     nextRunDate = dateKeyInTimeZone(nextRunAtMs, timezone);
     try {
-      const win = computeScheduleWindow(nextRunDate, windowMode, windowConfig, timezone);
+      const win = computeScheduleWindow(nextRunDate, windowMode, windowConfig, timezone, { runAtMs: nextRunAtMs });
       nextWindowStart = win?.windowStart ?? null;
       nextWindowEnd = win?.windowEnd ?? null;
+      nextWindowEndsAtRunTime = win?.endsAtRunTime ?? false;
     } catch {
       // Keep nulls if window config is invalid
     }
@@ -76,6 +78,7 @@ function scheduleDto(row: any, activeStats?: { platformCount: number; accountCou
     nextRunDate,
     nextWindowStart,
     nextWindowEnd,
+    nextWindowEndsAtRunTime,
     lastTriggeredAt: iso(row.last_triggered_at_ms),
     lastRunDate: row.last_run_date || null,
     lastTaskCount: Number(row.last_task_count || 0),

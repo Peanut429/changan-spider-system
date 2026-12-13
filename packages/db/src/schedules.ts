@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import {
   SCHEDULE_DEFAULT_TIME_ZONE,
+  addDaysToDateKey,
   computeNextRunAtMs,
   computeScheduleWindow,
   dateKeyInTimeZone,
   isCadenceRunDate,
   normalizeScheduleRule,
+  resolveEndOffsetDays,
   triggerMsOnDate,
   type NormalizedScheduleRule,
   type ScheduleCadenceConfig,
@@ -38,6 +40,8 @@ export type TriggerScheduleNowResult = {
   runDate: string;
   windowStart: string;
   windowEnd: string;
+  windowEndTsMs: number;
+  endsAtRunTime: boolean;
   taskIds: string[];
 };
 
@@ -118,14 +122,24 @@ async function insertTasksForSchedule(
   runDate: string,
   nowMs: number,
   triggerMode: "auto" | "manual",
-): Promise<{ taskIds: string[]; windowStart: string; windowEnd: string; error: string | null }> {
-  const window = computeScheduleWindow(runDate, rule.windowMode, rule.windowConfig, rule.timezone);
+): Promise<{
+  taskIds: string[];
+  windowStart: string;
+  windowEnd: string;
+  windowEndTsMs: number;
+  endsAtRunTime: boolean;
+  error: string | null;
+}> {
+  const window = computeScheduleWindow(runDate, rule.windowMode, rule.windowConfig, rule.timezone, { runAtMs: nowMs });
   if (!window) {
+    const endDate = addDaysToDateKey(runDate, resolveEndOffsetDays(rule.windowConfig));
     return {
       taskIds: [],
       windowStart: "",
       windowEnd: "",
-      error: `抓取起始日期晚于 ${runDate} 前一天，跳过本次执行`,
+      windowEndTsMs: 0,
+      endsAtRunTime: false,
+      error: `抓取起始日期晚于截止日期 ${endDate}，跳过本次执行`,
     };
   }
 
@@ -142,6 +156,8 @@ async function insertTasksForSchedule(
       taskIds: [],
       windowStart: window.windowStart,
       windowEnd: window.windowEnd,
+      windowEndTsMs: window.windowEndTsMs,
+      endsAtRunTime: window.endsAtRunTime,
       error: row.platform_mode === "selected"
         ? `账号类型「${label}」在所选平台下没有启用中的账号`
         : `账号类型「${label}」下没有启用中的账号`,
@@ -205,6 +221,8 @@ async function insertTasksForSchedule(
     taskIds,
     windowStart: window.windowStart,
     windowEnd: window.windowEnd,
+    windowEndTsMs: window.windowEndTsMs,
+    endsAtRunTime: window.endsAtRunTime,
     error: null,
   };
 }
@@ -426,6 +444,8 @@ export async function triggerScheduleNow(
       runDate,
       windowStart: outcome.windowStart,
       windowEnd: outcome.windowEnd,
+      windowEndTsMs: outcome.windowEndTsMs,
+      endsAtRunTime: outcome.endsAtRunTime,
       taskIds: outcome.taskIds,
     };
   } catch (error) {

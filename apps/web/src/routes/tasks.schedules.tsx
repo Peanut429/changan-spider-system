@@ -26,7 +26,7 @@ import {
   triggerSchedule,
 } from '@/lib/api'
 import type { Platform, TaskSchedule } from '@/lib/types'
-import { formatDateTime, todayKey } from '@/lib/format'
+import { formatClock, formatDateTime, todayKey } from '@/lib/format'
 import StarBorder from '@/components/StarBorder/StarBorder'
 import { ConsoleBar } from '@/components/console/console-bar'
 import { ConsolePage } from '@/components/console/console-page'
@@ -197,8 +197,11 @@ function TaskSchedulesPage() {
     setActingId(schedule.id)
     try {
       const res = await triggerSchedule(schedule.id)
+      const endText = res.result.endsAtRunTime && res.result.windowEndTsMs
+        ? `${res.result.windowEnd} ${formatClock(new Date(res.result.windowEndTsMs).toISOString())}`
+        : res.result.windowEnd
       toast.success(
-        `已生成 ${res.result.taskIds.length} 个任务（范围 ${res.result.windowStart} ~ ${res.result.windowEnd}），进入待执行`,
+        `已生成 ${res.result.taskIds.length} 个任务（范围 ${res.result.windowStart} ~ ${endText}），进入待执行`,
       )
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['schedules'] }),
@@ -378,7 +381,7 @@ function TaskSchedulesPage() {
                             </span>
                             <span className="text-[11px] tabular-nums text-muted-foreground">
                               {schedule.nextWindowStart && schedule.nextWindowEnd
-                                ? `${schedule.nextWindowStart} → ${schedule.nextWindowEnd}`
+                                ? `${schedule.nextWindowStart} → ${schedule.nextWindowEnd}${schedule.nextWindowEndsAtRunTime ? ` ${schedule.cadenceConfig.time}` : ''}`
                                 : '起始日期未到，将跳过'}
                             </span>
                           </div>

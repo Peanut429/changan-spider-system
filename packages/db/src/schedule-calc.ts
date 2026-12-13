@@ -18,6 +18,23 @@ export type ScheduleWindowConfig = {
   startDate?: string;
   /** Positive integer (1..3650), used when windowMode === 'rolling_days'. */
   days?: number;
+  /**
+   * Non-positive integer (-3650..0) representing the end date offset relative to `runDate`.
+   * Used when windowMode is 'fixed_start' or 'rolling_days':
+   *   0  = run date (today), ending at trigger/run time
+   *  -1  = yesterday (default when omitted)
+   *  -N  = N days before run date (ending at 23:59:59.999)
+   */
+  endOffsetDays?: number;
+};
+
+export type ComputeScheduleWindowOptions = {
+  /**
+   * Actual or scheduled trigger timestamp (UTC ms).
+   * When `endOffsetDays === 0` (today), `windowEndTsMs` stops at this run time
+   * (clamped to [runDate 00:00:00.000, runDate 23:59:59.999]).
+   */
+  runAtMs?: number;
 };
 
 export type ScheduleRule = {
@@ -41,6 +58,8 @@ export type ScheduleWindow = {
   windowEnd: string;
   windowStartTsMs: number;
   windowEndTsMs: number;
+  /** True when the window ends at trigger/run time on `runDate` (`endOffsetDays === 0`). */
+  endsAtRunTime: boolean;
 };
 
 export type ScheduleOccurrence = {
@@ -50,6 +69,7 @@ export type ScheduleOccurrence = {
   windowEnd: string | null;
   windowStartTsMs: number | null;
   windowEndTsMs: number | null;
+  endsAtRunTime: boolean;
 };
 
 const WEEKDAY_LABELS: Record<number, string> = {
@@ -185,6 +205,22 @@ export function parseTimeOfDay(timeText: string): { hour: number; minute: number
   return { hour, minute, normalized: `${pad2(hour)}:${pad2(minute)}` };
 }
 
+export function resolveEndOffsetDays(windowConfig?: ScheduleWindowConfig | null): number {
+  const raw = windowConfig?.endOffsetDays;
+  if (raw === undefined || raw === null) return -1;
+  const value = Number(raw);
+  if (!Number.isInteger(value)) {
+    throw new Error("截止日期偏移必须是 -3650 ~ 0 之间的整数");
+  }
+  if (value > 0) {
+    throw new Error("截止日期不能晚于触发当天");
+  }
+  if (value < -3650) {
+    throw new Error("截止日期偏移不能早于触发前 3650 天");
+  }
+  return value;
+}
+
 export function normalizeScheduleRule(input: {
   timezone?: unknown;
   cadenceType: unknown;
@@ -234,12 +270,14 @@ export function normalizeScheduleRule(input: {
       throw new Error("固定起始日期必须是有效的 YYYY-MM-DD");
     }
     windowConfig.startDate = startDate;
+    windowConfig.endOffsetDays = resolveEndOffsetDays(rawWindow as ScheduleWindowConfig);
   } else if (windowMode === "rolling_days") {
     const days = Number(rawWindow.days);
     if (!Number.isInteger(days) || days < 1 || days > 3650) {
       throw new Error("最近天数必须是 1 ~ 3650 之间的整数");
     }
     windowConfig.days = days;
+    windowConfig.endOffsetDays = resolveEndOffsetDays(rawWindow as ScheduleWindowConfig);
   }
 
   return {
@@ -252,34 +290,46 @@ export function normalizeScheduleRule(input: {
 }
 
 /**
- * Compute the data scrape window [windowStart 00:00:00.000, windowEnd 23:59:59.999]
- * for a schedule triggered on business day `runDate` (YYYY-MM-DD).
+ * Compute the data scrape window for a schedule triggered on business day `runDate` (YYYY-MM-DD).
  *
- * Returns null only when `fixed_start` has startDate > yesterday (not yet valid).
+ * - For `endOffsetDays < 0` (default `-1`, yesterday) and `previous_month`, the window covers
+ *   full calendar days `[windowStart 00:00:00.000, windowEnd 23:59:59.999]`.
+ * - For `endOffsetDays === 0` (today), `windowEnd` is `runDate` and `windowEndTsMs` stops at
+ *   `options.runAtMs` when provided (clamped within `runDate`), otherwise `23:59:59.999`.
+ *
+ * Returns null only when `fixed_start` has `startDate > windowEnd` (not yet valid).
  */
 export function computeScheduleWindow(
   runDate: string,
   windowMode: ScheduleWindowMode,
   windowConfig: ScheduleWindowConfig,
   timeZone = SCHEDULE_DEFAULT_TIME_ZONE,
+  options: ComputeScheduleWindowOptions = {},
 ): ScheduleWindow | null {
   const tz = normalizeScheduleTimeZone(timeZone);
   let windowStart: string;
   let windowEnd: string;
+  let endsAtRunTime = false;
 
   if (windowMode === "fixed_start") {
     const startDate = String(windowConfig.startDate || "").trim();
     if (!isValidDateKey(startDate)) throw new Error(`固定起始日期无效：${startDate}`);
+    const endOffsetDays = resolveEndOffsetDays(windowConfig);
     windowStart = startDate;
-    windowEnd = addDaysToDateKey(runDate, -1);
+    windowEnd = addDaysToDateKey(runDate, endOffsetDays);
     if (windowStart > windowEnd) return null;
+    endsAtRunTime = endOffsetDays === 0;
   } else if (windowMode === "rolling_days") {
     const days = Number(windowConfig.days);
     if (!Number.isInteger(days) || days < 1) throw new Error(`最近天数无效：${windowConfig.days}`);
-    // [D - N, D - 1]: exactly N full calendar days ending at yesterday 23:59:59.999.
-    // Example: Tuesday 2026-12-08 with days=7 -> 2026-12-01 (last Tue) ~ 2026-12-07 (Mon).
-    windowStart = addDaysToDateKey(runDate, -days);
-    windowEnd = addDaysToDateKey(runDate, -1);
+    const endOffsetDays = resolveEndOffsetDays(windowConfig);
+    // [windowEnd - (days - 1), windowEnd]:
+    // - endOffsetDays = -1, days = 7 -> [D - 7, D - 1] (7 full calendar days ending yesterday)
+    // - endOffsetDays =  0, days = 7 -> [D - 6, D] (7 calendar days ending at today's run time)
+    // - endOffsetDays = -2, days = 7 -> [D - 8, D - 2] (7 full calendar days ending 2 days ago)
+    windowEnd = addDaysToDateKey(runDate, endOffsetDays);
+    windowStart = addDaysToDateKey(windowEnd, -(days - 1));
+    endsAtRunTime = endOffsetDays === 0;
   } else if (windowMode === "previous_month") {
     const { year, month } = parseDateKeyParts(runDate);
     const prevYear = month === 1 ? year - 1 : year;
@@ -293,11 +343,21 @@ export function computeScheduleWindow(
 
   const startParts = parseDateKeyParts(windowStart);
   const endParts = parseDateKeyParts(windowEnd);
+  const windowStartTsMs = zonedDateTimeToMs(startParts.year, startParts.month, startParts.day, 0, 0, 0, 0, tz);
+  const endOfDayTsMs = zonedDateTimeToMs(endParts.year, endParts.month, endParts.day, 23, 59, 59, 999, tz);
+
+  let windowEndTsMs = endOfDayTsMs;
+  if (endsAtRunTime && options.runAtMs !== undefined && Number.isFinite(options.runAtMs)) {
+    const startOfEndDayTsMs = zonedDateTimeToMs(endParts.year, endParts.month, endParts.day, 0, 0, 0, 0, tz);
+    windowEndTsMs = Math.min(endOfDayTsMs, Math.max(startOfEndDayTsMs, Math.floor(options.runAtMs)));
+  }
+
   return {
     windowStart,
     windowEnd,
-    windowStartTsMs: zonedDateTimeToMs(startParts.year, startParts.month, startParts.day, 0, 0, 0, 0, tz),
-    windowEndTsMs: zonedDateTimeToMs(endParts.year, endParts.month, endParts.day, 23, 59, 59, 999, tz),
+    windowStartTsMs,
+    windowEndTsMs,
+    endsAtRunTime,
   };
 }
 
@@ -405,7 +465,13 @@ export function previewScheduleOccurrences(
   for (let i = 0; i < count; i++) {
     const runAtMs = computeNextRunAtMs(normalized, cursorMs, { excludeDate: skipDate });
     const runDate = dateKeyInTimeZone(runAtMs, normalized.timezone);
-    const window = computeScheduleWindow(runDate, normalized.windowMode, normalized.windowConfig, normalized.timezone);
+    const window = computeScheduleWindow(
+      runDate,
+      normalized.windowMode,
+      normalized.windowConfig,
+      normalized.timezone,
+      { runAtMs },
+    );
     results.push({
       runAtMs,
       runDate,
@@ -413,6 +479,7 @@ export function previewScheduleOccurrences(
       windowEnd: window?.windowEnd ?? null,
       windowStartTsMs: window?.windowStartTsMs ?? null,
       windowEndTsMs: window?.windowEndTsMs ?? null,
+      endsAtRunTime: window?.endsAtRunTime ?? false,
     });
     cursorMs = runAtMs;
     skipDate = null;
@@ -435,15 +502,33 @@ export function formatCadenceSummary(
   return `每月${days ? ` ${days}` : ""} ${time}`;
 }
 
+export function formatEndOffsetLabel(endOffsetDays: number): string {
+  if (endOffsetDays === 0) return "当天运行时间";
+  if (endOffsetDays === -1) return "昨天";
+  return `前 ${Math.abs(endOffsetDays)} 天`;
+}
+
 export function formatWindowSummary(
   windowMode: ScheduleWindowMode,
   windowConfig: ScheduleWindowConfig,
 ): string {
   if (windowMode === "fixed_start") {
-    return `${windowConfig.startDate || "—"} 起至昨天`;
+    let endOffsetDays = -1;
+    try {
+      endOffsetDays = resolveEndOffsetDays(windowConfig);
+    } catch {
+      endOffsetDays = -1;
+    }
+    return `${windowConfig.startDate || "—"} 起至${formatEndOffsetLabel(endOffsetDays)}`;
   }
   if (windowMode === "rolling_days") {
-    return `最近 ${windowConfig.days ?? "—"} 天（至昨天）`;
+    let endOffsetDays = -1;
+    try {
+      endOffsetDays = resolveEndOffsetDays(windowConfig);
+    } catch {
+      endOffsetDays = -1;
+    }
+    return `最近 ${windowConfig.days ?? "—"} 天（至${formatEndOffsetLabel(endOffsetDays)}）`;
   }
   return "上一自然月";
 }

@@ -5,6 +5,7 @@ import {
   buildDefaultScheduleName,
   isoWeekdayOfDateKey,
   previewScheduleOccurrences,
+  resolveEndOffsetDays,
   type ScheduleCadenceType,
   type SchedulePlatformMode,
   type ScheduleWindowMode,
@@ -40,6 +41,9 @@ const WEEKDAYS = [
 const MONTH_DAYS = Array.from({ length: 31 }, (_, i) => i + 1)
 
 const ROLLING_PRESETS = [7, 14, 30, 90] as const
+const END_DAYS_AGO_PRESETS = [2, 3, 7] as const
+
+type EndDatePreset = 'today' | 'yesterday' | 'days_ago'
 
 const WEEKDAY_NAME: Record<number, string> = {
   1: '周一',
@@ -62,6 +66,7 @@ type ScenarioPreset = {
   windowMode: ScheduleWindowMode
   startDate?: string
   days?: number
+  endOffsetDays?: number
 }
 
 const SCENARIO_PRESETS: ScenarioPreset[] = [
@@ -132,6 +137,8 @@ export function ScheduleDialog({
   const [windowMode, setWindowMode] = useState<ScheduleWindowMode>('fixed_start')
   const [startDate, setStartDate] = useState('2026-01-01')
   const [rollingDays, setRollingDays] = useState('90')
+  const [endPreset, setEndPreset] = useState<EndDatePreset>('yesterday')
+  const [endDaysAgo, setEndDaysAgo] = useState('2')
   const [taskLimit, setTaskLimit] = useState('0')
   const [priority, setPriority] = useState('100')
   const [saving, setSaving] = useState(false)
@@ -163,6 +170,22 @@ export function ScheduleDialog({
       setWindowMode(schedule.windowMode)
       setStartDate(schedule.windowConfig.startDate || '2026-01-01')
       setRollingDays(String(schedule.windowConfig.days ?? 90))
+      let savedOffset = -1
+      try {
+        savedOffset = resolveEndOffsetDays(schedule.windowConfig)
+      } catch {
+        savedOffset = -1
+      }
+      if (savedOffset === 0) {
+        setEndPreset('today')
+        setEndDaysAgo('2')
+      } else if (savedOffset === -1) {
+        setEndPreset('yesterday')
+        setEndDaysAgo('2')
+      } else {
+        setEndPreset('days_ago')
+        setEndDaysAgo(String(Math.abs(savedOffset)))
+      }
       setTaskLimit(String(schedule.taskLimit ?? 0))
       setPriority(String(schedule.priority ?? 100))
       return
@@ -180,6 +203,8 @@ export function ScheduleDialog({
     setWindowMode('fixed_start')
     setStartDate('2026-01-01')
     setRollingDays('90')
+    setEndPreset('yesterday')
+    setEndDaysAgo('2')
     setTaskLimit('0')
     setPriority('100')
   }, [open, schedule, accountTypes, supportedPlatformIds])
@@ -229,6 +254,15 @@ export function ScheduleDialog({
     setWindowMode(preset.windowMode)
     if (preset.startDate) setStartDate(preset.startDate)
     if (preset.days) setRollingDays(String(preset.days))
+    const nextOffset = preset.endOffsetDays ?? -1
+    if (nextOffset === 0) {
+      setEndPreset('today')
+    } else if (nextOffset === -1) {
+      setEndPreset('yesterday')
+    } else {
+      setEndPreset('days_ago')
+      setEndDaysAgo(String(Math.abs(nextOffset)))
+    }
   }
 
   const cadenceConfig = useMemo(() => ({
@@ -237,11 +271,21 @@ export function ScheduleDialog({
     ...(cadenceType === 'monthly' ? { monthDays } : {}),
   }), [cadenceType, time, weekdays, monthDays])
 
+  const endOffsetDays = useMemo(() => {
+    if (endPreset === 'today') return 0
+    if (endPreset === 'yesterday') return -1
+    const trimmed = endDaysAgo.trim()
+    if (!trimmed) return Number.NaN
+    const parsed = Number(trimmed)
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3650) return Number.NaN
+    return -parsed
+  }, [endPreset, endDaysAgo])
+
   const windowConfig = useMemo(() => {
-    if (windowMode === 'fixed_start') return { startDate }
-    if (windowMode === 'rolling_days') return { days: Number(rollingDays) }
+    if (windowMode === 'fixed_start') return { startDate, endOffsetDays }
+    if (windowMode === 'rolling_days') return { days: Number(rollingDays), endOffsetDays }
     return {}
-  }, [windowMode, startDate, rollingDays])
+  }, [windowMode, startDate, rollingDays, endOffsetDays])
 
   const suggestedName = useMemo(() => {
     try {
@@ -252,6 +296,13 @@ export function ScheduleDialog({
   }, [accountType, cadenceType, cadenceConfig, windowMode, windowConfig])
 
   const preview = useMemo(() => {
+    if (windowMode !== 'previous_month' && endPreset === 'days_ago') {
+      const trimmed = endDaysAgo.trim()
+      const parsed = Number(trimmed)
+      if (!trimmed || !Number.isInteger(parsed) || parsed < 1 || parsed > 3650) {
+        return { items: [], error: '前推天数必须是 1 ~ 3650 之间的整数（截止到当天请直接选择「当天」）' }
+      }
+    }
     try {
       const items = previewScheduleOccurrences(
         {
@@ -269,7 +320,7 @@ export function ScheduleDialog({
     } catch (error) {
       return { items: [], error: error instanceof Error ? error.message : '规则配置无效' }
     }
-  }, [cadenceType, cadenceConfig, windowMode, windowConfig, schedule?.lastRunDate])
+  }, [cadenceType, cadenceConfig, windowMode, windowConfig, endPreset, endDaysAgo, schedule?.lastRunDate])
 
   const hasClampedMonthDay = cadenceType === 'monthly' && monthDays.some((d) => d >= 29)
 
@@ -573,8 +624,8 @@ export function ScheduleDialog({
             <Label>抓取数据范围（相对于触发当天）</Label>
             <div className="grid grid-cols-3 gap-1.5">
               {([
-                { value: 'fixed_start', label: '固定起始日 → 昨天', sub: '如 2026-01-01 起' },
-                { value: 'rolling_days', label: '最近 N 天（至昨天）', sub: '如近 7 / 90 天' },
+                { value: 'fixed_start', label: '固定起始日', sub: '如 2026-01-01 起' },
+                { value: 'rolling_days', label: '最近 N 天', sub: '如近 7 / 90 天' },
                 { value: 'previous_month', label: '上一自然月', sub: '上月 1 日 ~ 月末' },
               ] as const).map((item) => (
                 <button
@@ -596,14 +647,16 @@ export function ScheduleDialog({
 
             {windowMode === 'fixed_start' ? (
               <div className="grid gap-1.5">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Input
                     type="date"
                     value={startDate}
                     onChange={(event) => setStartDate(event.target.value)}
                     className="w-44"
                   />
-                  <span className="text-xs text-muted-foreground">00:00:00 至 昨天 23:59:59</span>
+                  <span className="text-xs text-muted-foreground">
+                    00:00:00 起，{endPreset === 'today' ? '至当天运行时间' : endPreset === 'yesterday' ? '至昨天 23:59:59' : `至前 ${endDaysAgo || '?'} 天 23:59:59`}
+                  </span>
                 </div>
               </div>
             ) : null}
@@ -620,7 +673,11 @@ export function ScheduleDialog({
                   onChange={(event) => setRollingDays(event.target.value)}
                   className="w-24 tabular-nums"
                 />
-                <span className="text-xs text-muted-foreground">个完整自然日（截至昨天 23:59:59）</span>
+                <span className="text-xs text-muted-foreground">
+                  {endPreset === 'today'
+                    ? '天（含当天，截至运行时间）'
+                    : `个完整自然日（截至${endPreset === 'yesterday' ? '昨天' : `前 ${endDaysAgo || '?'} 天`} 23:59:59）`}
+                </span>
                 <div className="flex items-center gap-1">
                   {ROLLING_PRESETS.map((days) => (
                     <button
@@ -638,6 +695,79 @@ export function ScheduleDialog({
                     </button>
                   ))}
                 </div>
+              </div>
+            ) : null}
+
+            {windowMode !== 'previous_month' ? (
+              <div className="grid gap-1.5 rounded-md border border-border/80 bg-muted/20 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-medium text-foreground">截止时间（最晚至当天运行时间）</span>
+                  <div className="flex items-center gap-1">
+                    {([
+                      { value: 'today', label: '当天（运行时间）' },
+                      { value: 'yesterday', label: '昨天（前 1 天）' },
+                      { value: 'days_ago', label: '前 N 天' },
+                    ] as const).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => {
+                          setEndPreset(opt.value)
+                          if (opt.value === 'days_ago' && (!Number.isInteger(Number(endDaysAgo)) || Number(endDaysAgo) < 1)) {
+                            setEndDaysAgo('2')
+                          }
+                        }}
+                        className={cn(
+                          'rounded border px-2 py-1 text-[11px] font-medium transition-colors',
+                          endPreset === opt.value
+                            ? 'border-primary/50 bg-primary/10 text-primary'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {endPreset === 'days_ago' ? (
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <span className="text-xs text-muted-foreground">截止至触发前</span>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={3650}
+                      step={1}
+                      value={endDaysAgo}
+                      onChange={(event) => setEndDaysAgo(event.target.value)}
+                      className="h-8 w-20 tabular-nums"
+                    />
+                    <span className="text-xs text-muted-foreground">天 23:59:59</span>
+                    <div className="flex items-center gap-1">
+                      {END_DAYS_AGO_PRESETS.map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setEndDaysAgo(String(n))}
+                          className={cn(
+                            'rounded border px-2 py-0.5 text-[11px] tabular-nums transition-colors',
+                            Number(endDaysAgo) === n
+                              ? 'border-primary/50 bg-primary/10 text-primary'
+                              : 'border-border text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          前{n}天
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-muted-foreground">
+                    {endPreset === 'today'
+                      ? '抓取至触发当天的实际运行时刻为止，不会晚于运行时间。'
+                      : '抓取至触发前一天 23:59:59，覆盖完整自然日。'}
+                  </p>
+                )}
               </div>
             ) : null}
 
@@ -702,10 +832,11 @@ export function ScheduleDialog({
                         <span className="text-muted-foreground">
                           抓取 <strong className="font-medium text-foreground">{item.windowStart}</strong> 00:00
                           {' → '}
-                          <strong className="font-medium text-foreground">{item.windowEnd}</strong> 23:59
+                          <strong className="font-medium text-foreground">{item.windowEnd}</strong>{' '}
+                          {item.endsAtRunTime ? `${time}（运行时间）` : '23:59'}
                         </span>
                       ) : (
-                        <span className="text-amber-600">起始日期晚于昨天，本次将跳过</span>
+                        <span className="text-amber-600">起始日期晚于截止日期，本次将跳过</span>
                       )}
                     </li>
                   )

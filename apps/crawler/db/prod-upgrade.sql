@@ -245,8 +245,8 @@ comment on column task_schedules.priority is '生成任务的优先级（0~1000�
 comment on column task_schedules.timezone is '计划和抓取窗口使用的时区，默认 Asia/Shanghai';
 comment on column task_schedules.cadence_type is '触发频率：daily / weekly / monthly';
 comment on column task_schedules.cadence_config is '频率参数 JSON：time（HH:mm）、weekdays（1~7数组）、monthDays（1~31数组）';
-comment on column task_schedules.window_mode is '抓取窗口模式：fixed_start（固定起始日至昨天）/ rolling_days（近N天至昨天）/ previous_month（上一自然月）';
-comment on column task_schedules.window_config is '窗口参数 JSON：startDate（YYYY-MM-DD）或 days（正整数）';
+comment on column task_schedules.window_mode is '抓取窗口模式：fixed_start（固定起始日）/ rolling_days（最近N天）/ previous_month（上一自然月）';
+comment on column task_schedules.window_config is '窗口参数 JSON：startDate（YYYY-MM-DD）、days（正整数）、endOffsetDays（<=0，0=当天运行时间，默认-1=昨天，-N=前N天）';
 comment on column task_schedules.next_run_at_ms is '下一次预计触发时间戳（UTC毫秒）';
 comment on column task_schedules.last_triggered_at_ms is '最近一次触发生成任务的时间戳（UTC毫秒）';
 comment on column task_schedules.last_run_date is '最近一次自动触发的业务日（YYYY-MM-DD）';
