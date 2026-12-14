@@ -109,21 +109,93 @@ function likeCount(text: string, aid: string, ugcId: string | undefined): number
 
 type RscChunkMap = Map<string, any>;
 
-/** 把 RSC 流解析成 chunk map（只保留可 JSON 解析的顶层行）。 */
-function parseRscChunkMap(text: string): RscChunkMap {
+// React Flight 协议中按字节定长编码的帧类型：<id>:<TAG><hexByteLen>,<exact bytes>
+// 这类帧末尾不带换行符，下一个 chunk 直接紧贴在最后一个字节之后。
+const FLIGHT_LENGTH_PREFIXED_TAGS = new Set([
+  "T", // UTF-8 文本帧（例如 LinkedIn 新增的 protobuf base64 或大段 JSON）
+  "A", "O", "o", "U", "S", "s", "L", "l", "G", "g", "M", "m", "V", "b",
+]);
+
+function isHexByte(byte: number): boolean {
+  return (byte >= 0x30 && byte <= 0x39) // 0-9
+    || (byte >= 0x61 && byte <= 0x66)   // a-f
+    || (byte >= 0x41 && byte <= 0x46);  // A-F
+}
+
+/**
+ * 按 React Flight 帧边界把 RSC 流解析成 chunk map（只保留可 JSON 解析的顶层帧）。
+ * 不能简单按 `\n` 拆行：`T<hexLen>,<bytes>` 定长帧末尾没有换行符，按行拆会把紧跟其后的
+ * JSON chunk（如卡片正文容器）粘到同一行里，导致 JSON.parse 失败并丢掉整张卡的正文。
+ */
+export function parseRscChunkMap(text: string): RscChunkMap {
   const chunks: RscChunkMap = new Map();
-  for (const line of text.split(/\r?\n/)) {
-    const match = line.match(/^([0-9a-f]+):(.*)$/);
-    if (!match) continue;
-    let raw = match[2];
-    if (raw.startsWith("I")) continue;
-    if (raw[0] === "T" || raw[0] === "J") raw = raw.slice(raw.indexOf(",") + 1);
+  if (!text) return chunks;
+
+  const buf = Buffer.from(text, "utf8");
+  let offset = 0;
+
+  while (offset < buf.length) {
+    while (offset < buf.length && (buf[offset] === 0x0a || buf[offset] === 0x0d)) {
+      offset += 1;
+    }
+    if (offset >= buf.length) break;
+
+    // 扫描行首的十六进制 chunk id（最多 16 字节），后接 ':'
+    let cursor = offset;
+    const idLimit = Math.min(buf.length, offset + 16);
+    while (cursor < idLimit && isHexByte(buf[cursor])) cursor += 1;
+
+    if (cursor === offset || cursor >= buf.length || buf[cursor] !== 0x3a) {
+      const nl = buf.indexOf(0x0a, offset);
+      if (nl < 0) break;
+      offset = nl + 1;
+      continue;
+    }
+
+    const id = buf.subarray(offset, cursor).toString("utf8").toLowerCase();
+    const payloadStart = cursor + 1;
+    if (payloadStart >= buf.length) break;
+
+    const tagChar = String.fromCharCode(buf[payloadStart]);
+    let payloadBuf: Buffer | null = null;
+
+    if (FLIGHT_LENGTH_PREFIXED_TAGS.has(tagChar)) {
+      let lenEnd = payloadStart + 1;
+      const lenLimit = Math.min(buf.length, payloadStart + 17);
+      while (lenEnd < lenLimit && isHexByte(buf[lenEnd])) lenEnd += 1;
+
+      if (lenEnd > payloadStart + 1 && lenEnd < buf.length && buf[lenEnd] === 0x2c) {
+        const byteLen = parseInt(buf.subarray(payloadStart + 1, lenEnd).toString("utf8"), 16);
+        const dataStart = lenEnd + 1;
+        if (Number.isFinite(byteLen) && byteLen >= 0 && dataStart + byteLen <= buf.length) {
+          payloadBuf = buf.subarray(dataStart, dataStart + byteLen);
+          offset = dataStart + byteLen;
+        }
+      }
+    }
+
+    if (payloadBuf === null) {
+      const nl = buf.indexOf(0x0a, payloadStart);
+      const lineEnd = nl >= 0 ? nl : buf.length;
+      const trimmedEnd = lineEnd > payloadStart && buf[lineEnd - 1] === 0x0d ? lineEnd - 1 : lineEnd;
+      payloadBuf = buf.subarray(payloadStart, trimmedEnd);
+      offset = nl >= 0 ? nl + 1 : buf.length;
+    }
+
+    if (tagChar === "I") continue;
+
+    let raw = payloadBuf.toString("utf8");
+    if (tagChar === "J") {
+      const comma = raw.indexOf(",");
+      if (comma >= 0) raw = raw.slice(comma + 1);
+    }
     try {
-      chunks.set(match[1], JSON.parse(raw));
+      chunks.set(id, JSON.parse(raw));
     } catch {
-      // 非 JSON 的 chunk（图片/视频二进制等）跳过
+      // 非 JSON 的 chunk（protobuf base64 / 二进制等）跳过
     }
   }
+
   return chunks;
 }
 
@@ -351,15 +423,7 @@ export function activityIdsInOrder(text: string): string[] {
  * 的形式散在 chunk 里，按出现顺序去重抽取。
  */
 export function activityIdsFromRsc(text: string): string[] {
-  const chunks = new Map<string, any>();
-  const re = /^([0-9a-f]+):(.*)$/gm;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text))) {
-    let raw = m[2];
-    if (raw.startsWith("I")) raw = raw.slice(1);
-    else if (raw[0] === "T" || raw[0] === "J") raw = raw.slice(raw.indexOf(",") + 1);
-    try { chunks.set(m[1], JSON.parse(raw)); } catch { /* ignore */ }
-  }
+  const chunks = parseRscChunkMap(text);
   const root = chunks.get("0");
   if (!Array.isArray(root)) return activityIdsInOrder(text);
 
