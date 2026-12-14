@@ -26,6 +26,13 @@ export type TimelineTemplate = {
   headers: Record<string, string>;
 };
 
+export type XProfileStats = {
+  displayName: string;
+  screenName: string;
+  followersText: string;
+  followingText: string;
+};
+
 export type ParsedTweet = {
   id: string;
   createdAt: string;
@@ -82,6 +89,82 @@ export function operationNameFromUrl(url: string): string {
   } catch {
     return "unknown";
   }
+}
+
+const NON_PROFILE_PATHS = new Set([
+  "i",
+  "home",
+  "explore",
+  "notifications",
+  "messages",
+  "search",
+  "settings",
+  "login",
+]);
+
+export function screenNameFromProfileUrl(url?: string): string {
+  if (!url) return "";
+  try {
+    const first = new URL(url).pathname.split("/").filter(Boolean)[0] || "";
+    const cleaned = first.replace(/^@/, "");
+    if (!cleaned || NON_PROFILE_PATHS.has(cleaned.toLowerCase())) return "";
+    return cleaned;
+  } catch {
+    return "";
+  }
+}
+
+function pickExactCount(...values: unknown[]): string {
+  for (const value of values) {
+    if (value == null) continue;
+    if (typeof value === "string" && !value.trim()) continue;
+    const num = Number(value);
+    if (Number.isFinite(num) && num >= 0) {
+      return String(Math.trunc(num));
+    }
+  }
+  return "";
+}
+
+export function extractUserProfileStats(
+  userResult: any,
+  expectedScreenName?: string,
+): XProfileStats | null {
+  if (!userResult || typeof userResult !== "object") return null;
+
+  const screenName = String(
+    userResult?.core?.screen_name
+      || userResult?.legacy?.screen_name
+      || "",
+  ).trim();
+  const normalizedExpected = (expectedScreenName || "").replace(/^@/, "").trim().toLowerCase();
+  if (normalizedExpected && screenName && screenName.toLowerCase() !== normalizedExpected) {
+    return null;
+  }
+
+  const followersText = pickExactCount(
+    userResult?.relationship_counts?.followers,
+    userResult?.legacy?.followers_count,
+    userResult?.legacy?.normal_followers_count,
+  );
+  const followingText = pickExactCount(
+    userResult?.relationship_counts?.following,
+    userResult?.legacy?.friends_count,
+  );
+  if (!followersText && !followingText) return null;
+
+  const displayName = String(
+    userResult?.core?.name
+      || userResult?.legacy?.name
+      || "",
+  ).trim();
+
+  return {
+    displayName,
+    screenName,
+    followersText,
+    followingText,
+  };
 }
 
 export function toContentRow(tweet: ParsedTweet, account: string, index: number) {

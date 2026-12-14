@@ -2,11 +2,13 @@ import { assertPublishTime } from "../publish-time.ts";
 import { truncateText } from "../../core/strings.ts";
 import { pageFetch } from "../../core/page-http.ts";
 import {
+  extractUserProfileStats,
   operationNameFromUrl,
   type ParsedTweet,
   type TimelinePageResult,
   type TimelineSession,
   type TimelineTemplate,
+  type XProfileStats,
 } from "./shared.ts";
 
 /**
@@ -23,6 +25,11 @@ export function isLegacyGraphqlUrl(url: string): boolean {
 export function extractLegacyInstructions(body: any): any[] | null {
   const instructions = body?.data?.user?.result?.timeline?.timeline?.instructions;
   return Array.isArray(instructions) ? instructions : null;
+}
+
+export function extractLegacyProfile(body: any, expectedScreenName?: string): XProfileStats | null {
+  const userResult = body?.data?.user?.result || body?.data?.user_result_by_screen_name?.result;
+  return extractUserProfileStats(userResult, expectedScreenName);
 }
 
 function unwrapTweetResult(raw: any): any {

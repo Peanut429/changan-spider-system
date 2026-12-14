@@ -3,14 +3,17 @@ import type { AccountContext, AccountScrapeResult, PlatformScraper } from "../ty
 import {
   extractForwardedHeaders,
   hasRequiredAuthHeaders,
+  screenNameFromProfileUrl,
   toContentRow,
   type TimelineSession,
   type TimelineTemplate,
   type XArgs,
+  type XProfileStats,
 } from "./shared.ts";
 import {
   createLegacySession,
   extractLegacyInstructions,
+  extractLegacyProfile,
   isLegacyGraphqlUrl,
 } from "./legacy.ts";
 import {
@@ -18,6 +21,8 @@ import {
   captureRelayTemplateByScroll,
   createRelaySession,
   extractRelayInstructions,
+  extractRelayProfile,
+  extractRelaySsrProfile,
   extractRelaySsrTimeline,
   isRelayGraphqlUrl,
   type RelaySsrTimeline,
@@ -45,9 +50,13 @@ async function assertLoggedIn(page: any) {
   }
 }
 
-// 账号资料兼容旧版（JSON-LD + UserName）与新版 Relay（main h1 + 关注/粉丝链接 + 页面文本）。
-async function collectProfile(page: any, source: { account: string }) {
-  return page.evaluate((fallbackAccount: string) => {
+// 账号资料优先级：SSR/GraphQL 精确值 > 旧版 JSON-LD > 新版 React Fiber/Tooltip 精确值 > 页面展示文本。
+async function collectProfile(
+  page: any,
+  source: { account: string },
+  capturedProfile?: XProfileStats | null,
+) {
+  const domProfile = await page.evaluate((fallbackAccount: string) => {
     function text(el: Element | null) {
       return ((el as HTMLElement)?.innerText || el?.textContent || "").replace(/\s+/g, " ").trim();
     }
@@ -87,6 +96,41 @@ async function collectProfile(page: any, source: { account: string }) {
       }
       return null;
     }
+    function extractExactCountFromLinkFiber(el: Element | null) {
+      if (!el) return "";
+      try {
+        const fiberKey = Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
+        if (!fiberKey) return "";
+        const linkHref = el.getAttribute("href") || "";
+        let fiber = (el as any)[fiberKey];
+        let tooltipCount = "";
+        for (let depth = 0; depth < 15 && fiber; depth += 1) {
+          const props = fiber.memoizedProps;
+          if (props && typeof props === "object") {
+            if (typeof props.count === "number" && Number.isFinite(props.count) && props.count >= 0) {
+              const propLink = typeof props.link === "string"
+                ? props.link
+                : typeof props.href === "string"
+                  ? props.href
+                  : "";
+              if (!linkHref || !propLink || propLink === linkHref || propLink.endsWith(linkHref)) {
+                return String(Math.trunc(props.count));
+              }
+            }
+            if (!tooltipCount && typeof props.content === "string") {
+              const trimmed = props.content.trim();
+              if (/^\d{1,3}(?:,\d{3})*$|^\d+$/.test(trimmed)) {
+                tooltipCount = trimmed.replace(/,/g, "");
+              }
+            }
+          }
+          fiber = fiber.return;
+        }
+        return tooltipCount;
+      } catch {
+        return "";
+      }
+    }
     function pickNumberWithLabel(rootText: string, labelPattern: RegExp) {
       const label = labelPattern.source;
       const before = new RegExp(`([\\d.,]+\\s*[KMBkmb万千亿]?)\\s*(?:${label})`, "i").exec(rootText);
@@ -103,42 +147,56 @@ async function collectProfile(page: any, source: { account: string }) {
       || text(document.querySelector("main h1"))
       || text(document.querySelector("main h2"))
       || fallbackAccount;
-    const followersLinkText = text(
-      document.querySelector('main a[href$="/verified_followers"], main a[href$="/followers"]'),
-    );
-    const followingLinkText = text(document.querySelector('main a[href$="/following"]'));
+    const followersLinkEl = document.querySelector('main a[href$="/verified_followers"], main a[href$="/followers"]');
+    const followingLinkEl = document.querySelector('main a[href$="/following"]');
+    const followersLinkText = text(followersLinkEl);
+    const followingLinkText = text(followingLinkEl);
     const schema = parseProfileSchema();
+    const fiberFollowersText = extractExactCountFromLinkFiber(followersLinkEl);
+    const fiberFollowingText = extractExactCountFromLinkFiber(followingLinkEl);
     return {
       account: fallbackAccount,
       displayName: schema?.displayName || title.split("@")[0].trim() || fallbackAccount,
       profileUrl: schema?.profileUrl || location.href,
       followersText: schema?.followersText
+        || fiberFollowersText
         || pickNumberWithLabel(followersLinkText, /Followers|粉丝|关注者/)
         || pickNumberWithLabel(mainText, /Followers|粉丝|关注者/),
       followingText: schema?.followingText
+        || fiberFollowingText
         || pickNumberWithLabel(followingLinkText, /Following|正在关注|关注/)
         || pickNumberWithLabel(mainText, /Following|正在关注|关注/),
       pageTitle: document.title,
       rawHeaderText: text(header).slice(0, 1200).replace(/[\uD800-\uDBFF]$/, "") || mainText.slice(0, 1200).replace(/[\uD800-\uDBFF]$/, ""),
     };
   }, source.account);
+
+  if (!capturedProfile) return domProfile;
+  return {
+    ...domProfile,
+    displayName: capturedProfile.displayName || domProfile.displayName,
+    followersText: capturedProfile.followersText || domProfile.followersText,
+    followingText: capturedProfile.followingText || domProfile.followingText,
+  };
 }
 
 /**
- * 先挂监听再导航，自动识别当前账号页面处于哪种 X 前端模式：
+ * 先挂监听再导航，自动识别当前账号页面处于哪种 X 前端模式，并顺带捕获精确账号资料：
  *   1) legacy：旧版 SPA，页面加载时直接发出 /i/api/graphql/.../UserTweets
  *   2) relay：新版 React Streaming SSR + Relay，首屏内嵌在 HTML 中，接口走 api.x.com/graphql/...
  */
 async function detectAndInitTimelineSession(
   page: any,
   timeoutMs: number,
+  expectedScreenName: string,
   navigate: () => Promise<void>,
-): Promise<TimelineSession> {
+): Promise<{ session: TimelineSession; profile: XProfileStats | null }> {
   let legacyTemplate: TimelineTemplate | null = null;
   let relaySsr: RelaySsrTimeline | null = null;
   let relayAuthHeaders: Record<string, string> | null = null;
   let relayLiveTemplate: TimelineTemplate | null = null;
   let relayLiveInstructions: any[] | null = null;
+  let capturedProfile: XProfileStats | null = null;
   let failure: Error | null = null;
 
   const handler = async (response: any) => {
@@ -153,6 +211,9 @@ async function detectAndInitTimelineSession(
       } catch {
         return;
       }
+      if (!capturedProfile) {
+        capturedProfile = extractLegacyProfile(body, expectedScreenName);
+      }
       if (!extractLegacyInstructions(body)) return;
       const headers = extractForwardedHeaders(await response.request().allHeaders());
       if (!hasRequiredAuthHeaders(headers)) {
@@ -163,15 +224,20 @@ async function detectAndInitTimelineSession(
       return;
     }
 
-    // 2. 新版 Relay：主文档 HTML 流式 SSR 内嵌了第 1 页时间线与 queryHash/variables
+    // 2. 新版 Relay：主文档 HTML 流式 SSR 内嵌了账号资料与第 1 页时间线
     const req = response.request();
-    if (!relaySsr && req.resourceType() === "document" && response.status() === 200) {
+    if ((!relaySsr || !capturedProfile) && req.resourceType() === "document" && response.status() === 200) {
       const contentType = String(response.headers()?.["content-type"] || "").toLowerCase();
       if (contentType.includes("text/html")) {
         try {
           const html = await response.text();
-          const parsed = extractRelaySsrTimeline(html);
-          if (parsed) relaySsr = parsed;
+          if (!capturedProfile) {
+            capturedProfile = extractRelaySsrProfile(html, expectedScreenName);
+          }
+          if (!relaySsr) {
+            const parsed = extractRelaySsrTimeline(html);
+            if (parsed) relaySsr = parsed;
+          }
         } catch {
           // 忽略主文档读取异常，后续仍有 live/scroll 兜底
         }
@@ -179,7 +245,7 @@ async function detectAndInitTimelineSession(
       return;
     }
 
-    // 3. 新版 Relay：api.x.com/graphql/（任意请求都携带可用于翻页的授权头；若是时间线请求则直接捕获）
+    // 3. 新版 Relay：api.x.com/graphql/（任意请求都携带可用于翻页的授权头；同时顺带捕获资料或时间线）
     if (isRelayGraphqlUrl(url)) {
       if (req.method() === "OPTIONS") return;
       const headers = extractForwardedHeaders(await req.allHeaders());
@@ -194,6 +260,9 @@ async function detectAndInitTimelineSession(
         body = await response.json();
       } catch {
         return;
+      }
+      if (!capturedProfile) {
+        capturedProfile = extractRelayProfile(body, expectedScreenName);
       }
       const instructions = extractRelayInstructions(body);
       if (!instructions) return;
@@ -219,15 +288,18 @@ async function detectAndInitTimelineSession(
 
     while (!failure && Date.now() < deadline) {
       if (legacyTemplate) {
-        return createLegacySession(page, legacyTemplate);
+        return { session: createLegacySession(page, legacyTemplate), profile: capturedProfile };
       }
       if (relayLiveTemplate && relayLiveInstructions) {
-        return createRelaySession({
-          page,
-          initialInstructions: relayLiveInstructions,
-          template: relayLiveTemplate,
-          waitTimeoutMs: timeoutMs,
-        });
+        return {
+          session: createRelaySession({
+            page,
+            initialInstructions: relayLiveInstructions,
+            template: relayLiveTemplate,
+            waitTimeoutMs: timeoutMs,
+          }),
+          profile: capturedProfile,
+        };
       }
       if (relaySsr && relayAuthHeaders) {
         const template: TimelineTemplate | null = relaySsr.queryHash && relaySsr.variables
@@ -236,25 +308,31 @@ async function detectAndInitTimelineSession(
               headers: relayAuthHeaders,
             }
           : null;
-        return createRelaySession({
-          page,
-          initialInstructions: relaySsr.instructions,
-          template,
-          operationName: relaySsr.operationName,
-          waitTimeoutMs: timeoutMs,
-        });
+        return {
+          session: createRelaySession({
+            page,
+            initialInstructions: relaySsr.instructions,
+            template,
+            operationName: relaySsr.operationName,
+            waitTimeoutMs: timeoutMs,
+          }),
+          profile: capturedProfile,
+        };
       }
 
       // 若已从 SSR 拿到首屏，但等了一会儿仍没出现其它 api.x.com/graphql 请求头，
       // 也直接进入 relay 模式（第 1 页已有数据，仅在真需要翻第 2 页时才滚动捕获模板）。
       if (relaySsr && Date.now() - navigatedAt >= ssrHeaderGraceMs) {
-        return createRelaySession({
-          page,
-          initialInstructions: relaySsr.instructions,
-          template: null,
-          operationName: relaySsr.operationName,
-          waitTimeoutMs: timeoutMs,
-        });
+        return {
+          session: createRelaySession({
+            page,
+            initialInstructions: relaySsr.instructions,
+            template: null,
+            operationName: relaySsr.operationName,
+            waitTimeoutMs: timeoutMs,
+          }),
+          profile: capturedProfile,
+        };
       }
 
       // 没拿到 SSR 也还没等到 legacy 请求时，检测 DOM 是否已命中新版 Relay（window.__INITIAL_DATA__）
@@ -284,6 +362,9 @@ async function detectAndInitTimelineSession(
         return "";
       }
     }).catch(() => "");
+    if (html && !capturedProfile) {
+      capturedProfile = extractRelaySsrProfile(html, expectedScreenName);
+    }
     const fetchedSsr = html ? extractRelaySsrTimeline(html) : null;
     if (fetchedSsr) {
       const template: TimelineTemplate | null = fetchedSsr.queryHash && fetchedSsr.variables && relayAuthHeaders
@@ -292,23 +373,29 @@ async function detectAndInitTimelineSession(
             headers: relayAuthHeaders,
           }
         : null;
-      return createRelaySession({
-        page,
-        initialInstructions: fetchedSsr.instructions,
-        template,
-        operationName: fetchedSsr.operationName,
-        waitTimeoutMs: timeoutMs,
-      });
+      return {
+        session: createRelaySession({
+          page,
+          initialInstructions: fetchedSsr.instructions,
+          template,
+          operationName: fetchedSsr.operationName,
+          waitTimeoutMs: timeoutMs,
+        }),
+        profile: capturedProfile,
+      };
     }
 
     const remaining = Math.max(10000, timeoutMs - (Date.now() - navigatedAt));
     const captured = await captureRelayTemplateByScroll(page, remaining);
-    return createRelaySession({
-      page,
-      initialInstructions: null,
-      template: captured.template,
-      waitTimeoutMs: timeoutMs,
-    });
+    return {
+      session: createRelaySession({
+        page,
+        initialInstructions: null,
+        template: captured.template,
+        waitTimeoutMs: timeoutMs,
+      }),
+      profile: capturedProfile,
+    };
   }
 
   throw new Error(`等待 X 个人主页时间线接口响应超时（${timeoutMs}ms）：${page.url()}`);
@@ -397,13 +484,19 @@ export function createXScraper(): PlatformScraper {
 
       console.log(`正在抓取账号：${source.account} ${source.link}`);
       try {
-        const session = await detectAndInitTimelineSession(ctx.page, args.waitTimeoutMs, async () => {
-          await ctx.page.goto(source.link, { waitUntil: "domcontentloaded", timeout: 90000 });
-          if (args.requireLogin) await assertLoggedIn(ctx.page);
-        });
+        const expectedScreenName = screenNameFromProfileUrl(source.link);
+        const { session, profile: capturedProfile } = await detectAndInitTimelineSession(
+          ctx.page,
+          args.waitTimeoutMs,
+          expectedScreenName,
+          async () => {
+            await ctx.page.goto(source.link, { waitUntil: "domcontentloaded", timeout: 90000 });
+            if (args.requireLogin) await assertLoggedIn(ctx.page);
+          },
+        );
         console.log(`已识别 X 模式=${session.mode}，时间线接口=${session.operationName}${session.initialPage ? "（首屏来自 SSR）" : ""}`);
 
-        const profile = await collectProfile(ctx.page, source);
+        const profile = await collectProfile(ctx.page, source, capturedProfile);
         const accountRow = { ...profile, error: "" };
         const stats = await scrapeAccountTimeline({
           page: ctx.page,

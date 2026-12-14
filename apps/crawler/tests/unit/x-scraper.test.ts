@@ -2,17 +2,22 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   extractForwardedHeaders,
+  extractUserProfileStats,
   hasRequiredAuthHeaders,
+  screenNameFromProfileUrl,
   toContentRow,
 } from "../../src/platforms/x/shared.ts";
 import {
   extractLegacyInstructions,
+  extractLegacyProfile,
   isLegacyGraphqlUrl,
   parseLegacyTimelineInstructions,
 } from "../../src/platforms/x/legacy.ts";
 import {
   buildRelayTimelineUrl,
   extractRelayInstructions,
+  extractRelayProfile,
+  extractRelaySsrProfile,
   extractRelaySsrTimeline,
   isRelayGraphqlUrl,
   parseRelayTimelineInstructions,
@@ -411,4 +416,212 @@ test("scraper: detects relay mode via SSR HTML + api.x.com auth headers and pagi
   assert.equal(result.contentRows[1].tweetId, "3002");
   assert.equal(fetchedUrls.length, 1);
   assert.ok(fetchedUrls[0].includes("cursor-page-2"));
+});
+
+test("shared & legacy & relay: extracts exact follower and following counts from SSR and GraphQL payloads", () => {
+  assert.equal(screenNameFromProfileUrl("https://x.com/BYDGlobal"), "BYDGlobal");
+  assert.equal(screenNameFromProfileUrl("https://x.com/@BYDGlobal/"), "BYDGlobal");
+  assert.equal(screenNameFromProfileUrl("https://x.com/home"), "");
+
+  // Zero counts are valid exact counts
+  const zeroStats = extractUserProfileStats({
+    core: { name: "New Account", screen_name: "new_acc" },
+    relationship_counts: { followers: 0, following: 0 },
+  }, "new_acc");
+  assert.deepEqual(zeroStats, {
+    displayName: "New Account",
+    screenName: "new_acc",
+    followersText: "0",
+    followingText: "0",
+  });
+
+  // Mismatched screen_name should be rejected
+  assert.equal(extractUserProfileStats({
+    core: { name: "Other", screen_name: "OtherUser" },
+    relationship_counts: { followers: 999, following: 10 },
+  }, "BYDGlobal"), null);
+
+  // Legacy GraphQL UserByScreenName format
+  const legacyProfile = extractLegacyProfile({
+    data: {
+      user: {
+        result: {
+          core: { name: "BYD Global", screen_name: "BYDGlobal" },
+          legacy: { followers_count: 87631, friends_count: 57 },
+        },
+      },
+    },
+  }, "bydglobal");
+  assert.deepEqual(legacyProfile, {
+    displayName: "BYD Global",
+    screenName: "BYDGlobal",
+    followersText: "87631",
+    followingText: "57",
+  });
+
+  // Relay SSR HTML where a single <script> has multiple value:"..." blocks
+  const minimalUserPayload = {
+    data: {
+      user_result_by_screen_name: {
+        result: {
+          __typename: "User",
+          core: { screen_name: "BYDGlobal" },
+          legacy: { withheld_scope: "" },
+        },
+      },
+    },
+  };
+  const fullProfilePayload = {
+    data: {
+      user_result_by_screen_name: {
+        result: {
+          __typename: "User",
+          core: { name: "BYD Global", screen_name: "BYDGlobal" },
+          relationship_counts: { followers: 87631, following: 57 },
+        },
+      },
+    },
+  };
+  const html = [
+    "<html><body><script>",
+    `const a={kind:1,value:${JSON.stringify(JSON.stringify({ data: { viewer: {} } }))}};`,
+    `const b={kind:1,value:${JSON.stringify(JSON.stringify(minimalUserPayload))}};`,
+    `const c={kind:1,value:${JSON.stringify(JSON.stringify(fullProfilePayload))}};`,
+    "</script></body></html>",
+  ].join("");
+
+  const ssrProfile = extractRelaySsrProfile(html, "BYDGlobal");
+  assert.deepEqual(ssrProfile, {
+    displayName: "BYD Global",
+    screenName: "BYDGlobal",
+    followersText: "87631",
+    followingText: "57",
+  });
+  assert.deepEqual(extractRelayProfile(fullProfilePayload, "BYDGlobal"), ssrProfile);
+});
+
+test("scraper: prefers exact SSR relationship_counts over abbreviated DOM followersText", async () => {
+  const listeners: Array<(res: any) => void> = [];
+  const profilePayload = {
+    data: {
+      user_result_by_screen_name: {
+        result: {
+          __typename: "User",
+          core: { name: "BYD Global", screen_name: "BYDGlobal" },
+          relationship_counts: { followers: 87631, following: 57 },
+        },
+      },
+    },
+  };
+  const timelinePayload = {
+    data: {
+      user_result_by_screen_name: {
+        result: {
+          profile_user_originals_timeline: {
+            timeline: {
+              instructions: [
+                {
+                  __typename: "TimelineAddEntries",
+                  entries: [
+                    {
+                      content: {
+                        __typename: "TimelineTimelineItem",
+                        content: {
+                          tweet_results: {
+                            result: {
+                              __typename: "Tweet",
+                              rest_id: "4001",
+                              core: { user_results: { result: { core: { screen_name: "BYDGlobal" } } } },
+                              details: { created_at_ms: Date.parse("2026-12-09T10:00:00Z"), full_text: "Hello" },
+                              counts: { favorite_count: 1, reply_count: 0, retweet_count: 0, bookmark_count: 0 },
+                              views: { count: "100" },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      },
+    },
+  };
+  const keyRaw = `HASH456${JSON.stringify({ screenName: "BYDGlobal", count: 20 })}`;
+  const html = [
+    "<html>",
+    `<script>($R=>$R[1].next({key:"prof",value:${JSON.stringify(JSON.stringify(profilePayload))}}))</script>`,
+    `<script>($R=>$R[2].next({key:${JSON.stringify(keyRaw)},value:${JSON.stringify(JSON.stringify(timelinePayload))}}))</script>`,
+    "</html>",
+  ].join("");
+
+  const fakePage = {
+    url: () => "https://x.com/BYDGlobal",
+    on: (event: string, fn: any) => {
+      if (event === "response") listeners.push(fn);
+    },
+    off: (event: string, fn: any) => {
+      const idx = listeners.indexOf(fn);
+      if (idx >= 0) listeners.splice(idx, 1);
+    },
+    waitForTimeout: async () => {},
+    goto: async () => {
+      for (const fn of [...listeners]) {
+        await fn({
+          url: () => "https://x.com/BYDGlobal",
+          status: () => 200,
+          headers: () => ({ "content-type": "text/html; charset=utf-8" }),
+          request: () => ({ resourceType: () => "document", method: () => "GET", allHeaders: async () => ({}) }),
+          text: async () => html,
+        });
+        await fn({
+          url: () => "https://api.x.com/graphql/xyz/earlyActiveUserRequestQuery?variables=%7B%7D",
+          status: () => 200,
+          headers: () => ({ "content-type": "application/json" }),
+          request: () => ({
+            resourceType: () => "fetch",
+            method: () => "GET",
+            allHeaders: async () => ({
+              Authorization: "Bearer test-token",
+              "x-csrf-token": "test-csrf",
+            }),
+          }),
+          json: async () => ({ data: { user_type: "Normal" } }),
+        });
+      }
+    },
+    evaluate: async (fn: any, arg?: any) => {
+      const src = String(fn);
+      if (src.includes("SideNav_AccountSwitcher_Button")) {
+        return { loginForm: false, loginGate: false, loggedInNav: true, sample: "BYD Global" };
+      }
+      if (src.includes("parseProfileSchema")) {
+        return {
+          account: arg,
+          displayName: "BYD Global",
+          profileUrl: "https://x.com/BYDGlobal",
+          followersText: "87.6K",
+          followingText: "57",
+          pageTitle: "BYD Global (@BYDGlobal) / X",
+          rawHeaderText: "BYD Global 87.6K Followers",
+        };
+      }
+      return null;
+    },
+  };
+
+  const scraper = createXScraper();
+  const result = await scraper.scrapeAccount({
+    page: fakePage,
+    account: { id: "acc-byd", account: "BYDGlobal", link: "https://x.com/BYDGlobal" },
+    sinceTsMs: Date.parse("2026-12-01T00:00:00Z"),
+    untilTsMs: Date.parse("2026-12-10T00:00:00Z"),
+    limit: 0,
+  } as any);
+
+  assert.equal(result.accountRow.displayName, "BYD Global");
+  assert.equal(result.accountRow.followersText, "87631");
+  assert.equal(result.accountRow.followingText, "57");
 });

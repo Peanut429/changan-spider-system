@@ -3,12 +3,14 @@ import { truncateText } from "../../core/strings.ts";
 import { pageFetch } from "../../core/page-http.ts";
 import {
   extractForwardedHeaders,
+  extractUserProfileStats,
   hasRequiredAuthHeaders,
   operationNameFromUrl,
   type ParsedTweet,
   type TimelinePageResult,
   type TimelineSession,
   type TimelineTemplate,
+  type XProfileStats,
 } from "./shared.ts";
 
 /**
@@ -50,6 +52,47 @@ export function extractRelayInstructions(body: any): any[] | null {
     if (!key.startsWith("profile_user_") || !key.endsWith("_timeline")) continue;
     const candidate = (value as any)?.timeline?.instructions;
     if (Array.isArray(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function extractRelayProfile(body: any, expectedScreenName?: string): XProfileStats | null {
+  const userResult = body?.data?.user_result_by_screen_name?.result;
+  return extractUserProfileStats(userResult, expectedScreenName);
+}
+
+/**
+ * 解析新版 X 主页 HTML 流式 SSR 中的账号资料块：
+ * 同一个 <script> 内可能包含多个 `value:"..."` 的 Relay payload，
+ * 其中资料查询结果包含 `data.user_result_by_screen_name.result.relationship_counts.{followers, following}`。
+ */
+export function extractRelaySsrProfile(html: string, expectedScreenName?: string): XProfileStats | null {
+  if (!html || !html.includes("user_result_by_screen_name")) return null;
+  const scriptRe = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+  const valueRe = /(?:^|[,{]\s*)value:"((?:\\.|[^"\\])*)"/g;
+  let scriptMatch: RegExpExecArray | null;
+  while ((scriptMatch = scriptRe.exec(html)) !== null) {
+    const scriptText = scriptMatch[1];
+    if (!scriptText.includes("user_result_by_screen_name")) continue;
+    valueRe.lastIndex = 0;
+    let valueMatch: RegExpExecArray | null;
+    while ((valueMatch = valueRe.exec(scriptText)) !== null) {
+      let rawValue: string;
+      try {
+        rawValue = JSON.parse(`"${valueMatch[1]}"`);
+      } catch {
+        continue;
+      }
+      if (!rawValue.includes("user_result_by_screen_name")) continue;
+      let payload: any;
+      try {
+        payload = JSON.parse(rawValue);
+      } catch {
+        continue;
+      }
+      const profile = extractRelayProfile(payload, expectedScreenName);
+      if (profile) return profile;
+    }
   }
   return null;
 }
