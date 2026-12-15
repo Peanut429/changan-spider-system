@@ -19,6 +19,7 @@ import { Route as PostContentIdRouteImport } from './routes/post.$contentId'
 import { Route as TasksIndexRouteImport } from './routes/tasks.index'
 import { Route as TasksTaskIdRouteImport } from './routes/tasks.$taskId'
 import { Route as TasksSchedulesRouteImport } from './routes/tasks.schedules'
+import { Route as TasksSchedulesScheduleIdRouteImport } from './routes/tasks.schedules_.$scheduleId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -70,6 +71,12 @@ const TasksSchedulesRoute = TasksSchedulesRouteImport.update({
   path: '/schedules',
   getParentRoute: () => TasksRoute,
 } as any)
+const TasksSchedulesScheduleIdRoute =
+  TasksSchedulesScheduleIdRouteImport.update({
+    id: '/schedules_/$scheduleId',
+    path: '/schedules/$scheduleId',
+    getParentRoute: () => TasksRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -82,6 +89,7 @@ export interface FileRoutesByFullPath {
   '/tasks/$taskId': typeof TasksTaskIdRoute
   '/tasks/schedules': typeof TasksSchedulesRoute
   '/tasks/': typeof TasksIndexRoute
+  '/tasks/schedules/$scheduleId': typeof TasksSchedulesScheduleIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -93,6 +101,7 @@ export interface FileRoutesByTo {
   '/tasks/$taskId': typeof TasksTaskIdRoute
   '/tasks/schedules': typeof TasksSchedulesRoute
   '/tasks': typeof TasksIndexRoute
+  '/tasks/schedules/$scheduleId': typeof TasksSchedulesScheduleIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -106,6 +115,7 @@ export interface FileRoutesById {
   '/tasks/$taskId': typeof TasksTaskIdRoute
   '/tasks/schedules': typeof TasksSchedulesRoute
   '/tasks/': typeof TasksIndexRoute
+  '/tasks/schedules_/$scheduleId': typeof TasksSchedulesScheduleIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -120,6 +130,7 @@ export interface FileRouteTypes {
     | '/tasks/$taskId'
     | '/tasks/schedules'
     | '/tasks/'
+    | '/tasks/schedules/$scheduleId'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -131,6 +142,7 @@ export interface FileRouteTypes {
     | '/tasks/$taskId'
     | '/tasks/schedules'
     | '/tasks'
+    | '/tasks/schedules/$scheduleId'
   id:
     | '__root__'
     | '/'
@@ -143,6 +155,7 @@ export interface FileRouteTypes {
     | '/tasks/$taskId'
     | '/tasks/schedules'
     | '/tasks/'
+    | '/tasks/schedules_/$scheduleId'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -227,6 +240,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof TasksSchedulesRouteImport
       parentRoute: typeof TasksRoute
     }
+    '/tasks/schedules_/$scheduleId': {
+      id: '/tasks/schedules_/$scheduleId'
+      path: '/schedules/$scheduleId'
+      fullPath: '/tasks/schedules/$scheduleId'
+      preLoaderRoute: typeof TasksSchedulesScheduleIdRouteImport
+      parentRoute: typeof TasksRoute
+    }
   }
 }
 
@@ -234,12 +254,14 @@ interface TasksRouteChildren {
   TasksTaskIdRoute: typeof TasksTaskIdRoute
   TasksSchedulesRoute: typeof TasksSchedulesRoute
   TasksIndexRoute: typeof TasksIndexRoute
+  TasksSchedulesScheduleIdRoute: typeof TasksSchedulesScheduleIdRoute
 }
 
 const TasksRouteChildren: TasksRouteChildren = {
   TasksTaskIdRoute: TasksTaskIdRoute,
   TasksSchedulesRoute: TasksSchedulesRoute,
   TasksIndexRoute: TasksIndexRoute,
+  TasksSchedulesScheduleIdRoute: TasksSchedulesScheduleIdRoute,
 }
 
 const TasksRouteWithChildren = TasksRoute._addFileChildren(TasksRouteChildren)

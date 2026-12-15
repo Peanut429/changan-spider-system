@@ -39,7 +39,7 @@ create table if not exists task_schedules (
     platform_mode in ('all_active', 'selected')
   ),
   constraint ck_task_schedules_cadence_type check (
-    cadence_type in ('daily', 'weekly', 'monthly')
+    cadence_type in ('hourly', 'daily', 'weekly', 'monthly')
   ),
   constraint ck_task_schedules_window_mode check (
     window_mode in ('fixed_start', 'rolling_days', 'previous_month')
@@ -65,13 +65,13 @@ comment on column task_schedules.platform_ids is 'platform_mode=selected 时的�
 comment on column task_schedules.task_limit is '每个生成任务的内容上限，0 表示不限制';
 comment on column task_schedules.priority is '生成任务的优先级（0~1000，越小越优先）';
 comment on column task_schedules.timezone is '计划和抓取窗口使用的时区，默认 Asia/Shanghai';
-comment on column task_schedules.cadence_type is '触发频率：daily / weekly / monthly';
-comment on column task_schedules.cadence_config is '频率参数 JSON：time（HH:mm）、weekdays（1~7数组）、monthDays（1~31数组）';
+comment on column task_schedules.cadence_type is '触发频率：hourly / daily / weekly / monthly';
+comment on column task_schedules.cadence_config is '频率参数 JSON：hourly 用 intervalHours（1~24）、minute（0~59）；daily/weekly/monthly 用 time（HH:mm）、weekdays（1~7数组）、monthDays（1~31数组）';
 comment on column task_schedules.window_mode is '抓取窗口模式：fixed_start（固定起始日）/ rolling_days（最近N天）/ previous_month（上一自然月）';
 comment on column task_schedules.window_config is '窗口参数 JSON：startDate（YYYY-MM-DD）、days（正整数）、endOffsetDays（<=0，0=当天运行时间，默认-1=昨天，-N=前N天）';
 comment on column task_schedules.next_run_at_ms is '下一次预计触发时间戳（UTC毫秒）';
 comment on column task_schedules.last_triggered_at_ms is '最近一次触发生成任务的时间戳（UTC毫秒）';
-comment on column task_schedules.last_run_date is '最近一次自动触发的业务日（YYYY-MM-DD）';
+comment on column task_schedules.last_run_date is '最近一次自动触发的槽位键（日/周/月为 YYYY-MM-DD，每小时为 YYYY-MM-DDTHH:mm）';
 comment on column task_schedules.last_task_count is '最近一次触发生成的任务数';
 comment on column task_schedules.last_error is '最近一次触发异常信息（如该类型下无可用账号）';
 comment on column task_schedules.created_ts_ms is '创建时间（毫秒）';
@@ -96,9 +96,9 @@ create unique index if not exists uq_scrape_tasks_schedule_day_platform
   where schedule_id is not null and schedule_run_date is not null;
 
 comment on column scrape_tasks.schedule_id is '生成该任务的周期计划id（task_schedules.id）；手动任务为空';
-comment on column scrape_tasks.schedule_run_date is '周期计划自动触发的业务日（YYYY-MM-DD），用于同日同平台幂等去重';
+comment on column scrape_tasks.schedule_run_date is '周期计划自动触发的槽位键（日/周/月为 YYYY-MM-DD，每小时为 YYYY-MM-DDTHH:mm），用于同槽位同平台幂等去重';
 comment on index idx_scrape_tasks_schedule is '按周期计划查询已生成的任务';
-comment on index uq_scrape_tasks_schedule_day_platform is '同一周期计划在同一业务日、同一平台只生成一条自动任务';
+comment on index uq_scrape_tasks_schedule_day_platform is '同一周期计划在同一触发槽位、同一平台只生成一条自动任务';
 
 commit;
 

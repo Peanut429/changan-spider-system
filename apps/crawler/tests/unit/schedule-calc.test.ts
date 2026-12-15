@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  computeLatestDueHourlySlot,
   computeNextRunAtMs,
   computeScheduleWindow,
   dateKeyInTimeZone,
+  extractDateFromSlotKey,
+  formatCadenceSummary,
   formatWindowSummary,
   normalizeScheduleRule,
   previewScheduleOccurrences,
@@ -298,4 +301,112 @@ test("previewScheduleOccurrences 与 formatWindowSummary：支持当天运行时
   assert.equal(formatWindowSummary("fixed_start", { startDate: "2026-01-01", endOffsetDays: -3 }), "2026-01-01 起至前 3 天");
   assert.equal(formatWindowSummary("rolling_days", { days: 7, endOffsetDays: 0 }), "最近 7 天（至当天运行时间）");
   assert.equal(formatWindowSummary("rolling_days", { days: 7, endOffsetDays: -2 }), "最近 7 天（至前 2 天）");
+});
+
+test("hourly 频率：每小时整点、跨午夜、excludeSlot 与固定起始日至运行时间预览", () => {
+  const rule = {
+    timezone: "Asia/Shanghai",
+    cadenceType: "hourly" as const,
+    cadenceConfig: { intervalHours: 1, minute: 0 },
+    windowMode: "fixed_start" as const,
+    windowConfig: { startDate: "2026-12-12", endOffsetDays: 0 },
+  };
+
+  // 2026-12-15 22:15 -> 下 3 次为 23:00、次日 00:00、次日 01:00
+  const fromMs = Date.parse("2026-12-15T22:15:00+08:00");
+  const list = previewScheduleOccurrences(rule, 3, fromMs);
+  assert.deepEqual(
+    list.map((item) => ({
+      slotKey: item.slotKey,
+      runDate: item.runDate,
+      windowStart: item.windowStart,
+      windowEnd: item.windowEnd,
+      windowEndTsMs: item.windowEndTsMs,
+      endsAtRunTime: item.endsAtRunTime,
+    })),
+    [
+      {
+        slotKey: "2026-12-15T23:00",
+        runDate: "2026-12-15",
+        windowStart: "2026-12-12",
+        windowEnd: "2026-12-15",
+        windowEndTsMs: Date.parse("2026-12-15T23:00:00.000+08:00"),
+        endsAtRunTime: true,
+      },
+      {
+        slotKey: "2026-12-16T00:00",
+        runDate: "2026-12-16",
+        windowStart: "2026-12-12",
+        windowEnd: "2026-12-16",
+        windowEndTsMs: Date.parse("2026-12-16T00:00:00.000+08:00"),
+        endsAtRunTime: true,
+      },
+      {
+        slotKey: "2026-12-16T01:00",
+        runDate: "2026-12-16",
+        windowStart: "2026-12-12",
+        windowEnd: "2026-12-16",
+        windowEndTsMs: Date.parse("2026-12-16T01:00:00.000+08:00"),
+        endsAtRunTime: true,
+      },
+    ],
+  );
+
+  // excludeSlot 只跳过对应小时槽位，不跳过当天其余小时
+  assert.equal(
+    computeNextRunAtMs(rule, Date.parse("2026-12-15T21:59:00+08:00"), { excludeSlot: "2026-12-15T22:00" }),
+    Date.parse("2026-12-15T23:00:00+08:00"),
+  );
+  // 传入纯日期 YYYY-MM-DD 的 excludeDate 时不影响 hourly 后续小时
+  assert.equal(
+    computeNextRunAtMs(rule, Date.parse("2026-12-15T21:59:00+08:00"), { excludeDate: "2026-12-15" }),
+    Date.parse("2026-12-15T22:00:00+08:00"),
+  );
+
+  // 每 2 小时 :15 -> 00:15, 02:15, ..., 22:15
+  const every2h = {
+    ...rule,
+    cadenceConfig: { intervalHours: 2, minute: 15 },
+  };
+  assert.equal(
+    computeNextRunAtMs(every2h, Date.parse("2026-12-15T21:00:00+08:00")),
+    Date.parse("2026-12-15T22:15:00+08:00"),
+  );
+  assert.equal(
+    computeNextRunAtMs(every2h, Date.parse("2026-12-15T22:15:00+08:00")),
+    Date.parse("2026-12-16T00:15:00+08:00"),
+  );
+
+  // computeLatestDueHourlySlot：停机恢复或轻微延迟只取当前最近槽位
+  const latest = computeLatestDueHourlySlot(every2h, Date.parse("2026-12-15T23:50:00+08:00"));
+  assert.equal(latest.slotKey, "2026-12-15T22:15");
+  assert.equal(latest.runDate, "2026-12-15");
+
+  const earlyMorning = computeLatestDueHourlySlot(every2h, Date.parse("2026-12-16T00:10:00+08:00"));
+  assert.equal(earlyMorning.slotKey, "2026-12-15T22:15");
+
+  assert.equal(formatCadenceSummary("hourly", { intervalHours: 1, minute: 0 }), "每小时整点");
+  assert.equal(formatCadenceSummary("hourly", { intervalHours: 1, minute: 30 }), "每小时 :30");
+  assert.equal(formatCadenceSummary("hourly", { intervalHours: 2, minute: 0 }), "每 2 小时整点");
+  assert.equal(extractDateFromSlotKey("2026-12-15T22:00"), "2026-12-15");
+  assert.equal(extractDateFromSlotKey("2026-12-15"), "2026-12-15");
+
+  assert.throws(
+    () => normalizeScheduleRule({
+      cadenceType: "hourly",
+      cadenceConfig: { intervalHours: 0, minute: 0 },
+      windowMode: "fixed_start",
+      windowConfig: { startDate: "2026-12-12", endOffsetDays: 0 },
+    }),
+    /小时频率间隔/,
+  );
+  assert.throws(
+    () => normalizeScheduleRule({
+      cadenceType: "hourly",
+      cadenceConfig: { intervalHours: 1, minute: 60 },
+      windowMode: "fixed_start",
+      windowConfig: { startDate: "2026-12-12", endOffsetDays: 0 },
+    }),
+    /触发分钟/,
+  );
 });

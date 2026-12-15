@@ -12,6 +12,7 @@ import {
 } from '@changan/db/schedule-calc'
 
 import { createSchedule, updateSchedule } from '@/lib/api'
+import { formatClock } from '@/lib/format'
 import type { Platform, ScheduleInput, TaskSchedule } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { PlatformMark } from '@/components/platform-mark'
@@ -42,6 +43,7 @@ const MONTH_DAYS = Array.from({ length: 31 }, (_, i) => i + 1)
 
 const ROLLING_PRESETS = [7, 14, 30, 90] as const
 const END_DAYS_AGO_PRESETS = [2, 3, 7] as const
+const HOURLY_INTERVAL_PRESETS = [1, 2, 4, 6] as const
 
 type EndDatePreset = 'today' | 'yesterday' | 'days_ago'
 
@@ -60,16 +62,31 @@ type ScenarioPreset = {
   label: string
   hint: string
   cadenceType: ScheduleCadenceType
-  time: string
+  time?: string
+  intervalHours?: number
+  minute?: number
   weekdays?: number[]
   monthDays?: number[]
   windowMode: ScheduleWindowMode
   startDate?: string
   days?: number
   endOffsetDays?: number
+  priority?: number
 }
 
 const SCENARIO_PRESETS: ScenarioPreset[] = [
+  {
+    id: 'hourly-monitor',
+    label: '每小时监控',
+    hint: '每小时整点抓至当前时间',
+    cadenceType: 'hourly',
+    intervalHours: 1,
+    minute: 0,
+    windowMode: 'fixed_start',
+    startDate: '2026-12-12',
+    endOffsetDays: 0,
+    priority: 10,
+  },
   {
     id: 'hq-daily',
     label: '每日累计',
@@ -132,6 +149,8 @@ export function ScheduleDialog({
   const [platformIds, setPlatformIds] = useState<string[]>([])
   const [cadenceType, setCadenceType] = useState<ScheduleCadenceType>('daily')
   const [time, setTime] = useState('09:00')
+  const [intervalHours, setIntervalHours] = useState('1')
+  const [hourlyMinute, setHourlyMinute] = useState('0')
   const [weekdays, setWeekdays] = useState<number[]>([1])
   const [monthDays, setMonthDays] = useState<number[]>([1])
   const [windowMode, setWindowMode] = useState<ScheduleWindowMode>('fixed_start')
@@ -165,6 +184,8 @@ export function ScheduleDialog({
         : supportedPlatformIds(schedule.accountType || ''))
       setCadenceType(schedule.cadenceType)
       setTime(schedule.cadenceConfig.time || '09:00')
+      setIntervalHours(String(schedule.cadenceConfig.intervalHours ?? 1))
+      setHourlyMinute(String(schedule.cadenceConfig.minute ?? 0))
       setWeekdays(schedule.cadenceConfig.weekdays?.length ? schedule.cadenceConfig.weekdays : [1])
       setMonthDays(schedule.cadenceConfig.monthDays?.length ? schedule.cadenceConfig.monthDays : [1])
       setWindowMode(schedule.windowMode)
@@ -198,6 +219,8 @@ export function ScheduleDialog({
     setPlatformIds(supportedPlatformIds(initialType))
     setCadenceType('daily')
     setTime('09:00')
+    setIntervalHours('1')
+    setHourlyMinute('0')
     setWeekdays([1])
     setMonthDays([1])
     setWindowMode('fixed_start')
@@ -248,12 +271,15 @@ export function ScheduleDialog({
 
   const applyPreset = (preset: ScenarioPreset) => {
     setCadenceType(preset.cadenceType)
-    setTime(preset.time)
+    if (preset.time) setTime(preset.time)
+    if (preset.intervalHours !== undefined) setIntervalHours(String(preset.intervalHours))
+    if (preset.minute !== undefined) setHourlyMinute(String(preset.minute))
     if (preset.weekdays) setWeekdays(preset.weekdays)
     if (preset.monthDays) setMonthDays(preset.monthDays)
     setWindowMode(preset.windowMode)
     if (preset.startDate) setStartDate(preset.startDate)
     if (preset.days) setRollingDays(String(preset.days))
+    if (preset.priority !== undefined) setPriority(String(preset.priority))
     const nextOffset = preset.endOffsetDays ?? -1
     if (nextOffset === 0) {
       setEndPreset('today')
@@ -265,11 +291,19 @@ export function ScheduleDialog({
     }
   }
 
-  const cadenceConfig = useMemo(() => ({
-    time,
-    ...(cadenceType === 'weekly' ? { weekdays } : {}),
-    ...(cadenceType === 'monthly' ? { monthDays } : {}),
-  }), [cadenceType, time, weekdays, monthDays])
+  const cadenceConfig = useMemo(() => {
+    if (cadenceType === 'hourly') {
+      return {
+        intervalHours: Number(intervalHours),
+        minute: Number(hourlyMinute),
+      }
+    }
+    return {
+      time,
+      ...(cadenceType === 'weekly' ? { weekdays } : {}),
+      ...(cadenceType === 'monthly' ? { monthDays } : {}),
+    }
+  }, [cadenceType, time, intervalHours, hourlyMinute, weekdays, monthDays])
 
   const endOffsetDays = useMemo(() => {
     if (endPreset === 'today') return 0
@@ -314,13 +348,15 @@ export function ScheduleDialog({
         },
         3,
         Date.now(),
-        schedule?.lastRunDate || undefined,
+        cadenceType === 'hourly'
+          ? (schedule?.lastRunSlot || undefined)
+          : (schedule?.lastRunDate || undefined),
       )
       return { items, error: null as string | null }
     } catch (error) {
       return { items: [], error: error instanceof Error ? error.message : '规则配置无效' }
     }
-  }, [cadenceType, cadenceConfig, windowMode, windowConfig, endPreset, endDaysAgo, schedule?.lastRunDate])
+  }, [cadenceType, cadenceConfig, windowMode, windowConfig, endPreset, endDaysAgo, schedule?.lastRunDate, schedule?.lastRunSlot])
 
   const hasClampedMonthDay = cadenceType === 'monthly' && monthDays.some((d) => d >= 29)
 
@@ -390,7 +426,7 @@ export function ScheduleDialog({
                 <Sparkles className="size-3.5 text-primary" />
                 <span>常用模板（一键填充）</span>
               </div>
-              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
                 {SCENARIO_PRESETS.map((preset) => (
                   <button
                     key={preset.id}
@@ -538,9 +574,10 @@ export function ScheduleDialog({
 
           <div className="grid gap-2.5">
             <Label>执行频率（北京时间 UTC+8）</Label>
-            <div className="grid grid-cols-[1fr_120px] items-center gap-2">
-              <div className="grid grid-cols-3 gap-1.5">
+            <div className={cn('grid items-center gap-2', cadenceType === 'hourly' ? 'grid-cols-1' : 'grid-cols-[1fr_120px]')}>
+              <div className="grid grid-cols-4 gap-1.5">
                 {([
+                  { value: 'hourly', label: '每小时' },
                   { value: 'daily', label: '每天' },
                   { value: 'weekly', label: '每周' },
                   { value: 'monthly', label: '每月' },
@@ -548,7 +585,13 @@ export function ScheduleDialog({
                   <button
                     key={item.value}
                     type="button"
-                    onClick={() => setCadenceType(item.value)}
+                    onClick={() => {
+                      setCadenceType(item.value)
+                      if (item.value === 'hourly' && !schedule) {
+                        setEndPreset('today')
+                        if (priority === '100') setPriority('10')
+                      }
+                    }}
                     className={cn(
                       'h-9 rounded-md border text-[12.5px] font-medium transition-colors',
                       cadenceType === item.value
@@ -560,8 +603,58 @@ export function ScheduleDialog({
                   </button>
                 ))}
               </div>
-              <Input type="time" value={time} onChange={(event) => setTime(event.target.value)} />
+              {cadenceType !== 'hourly' ? (
+                <Input type="time" value={time} onChange={(event) => setTime(event.target.value)} />
+              ) : null}
             </div>
+
+            {cadenceType === 'hourly' ? (
+              <div className="grid gap-2 rounded-md border border-border/80 bg-muted/20 p-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-muted-foreground">每隔</span>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={24}
+                    step={1}
+                    value={intervalHours}
+                    onChange={(event) => setIntervalHours(event.target.value)}
+                    className="h-8 w-20 tabular-nums"
+                  />
+                  <span className="text-xs text-muted-foreground">小时，在第</span>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={59}
+                    step={1}
+                    value={hourlyMinute}
+                    onChange={(event) => setHourlyMinute(event.target.value)}
+                    className="h-8 w-20 tabular-nums"
+                  />
+                  <span className="text-xs text-muted-foreground">分触发</span>
+                  <div className="flex items-center gap-1">
+                    {HOURLY_INTERVAL_PRESETS.map((h) => (
+                      <button
+                        key={h}
+                        type="button"
+                        onClick={() => setIntervalHours(String(h))}
+                        className={cn(
+                          'rounded border px-2 py-0.5 text-[11px] tabular-nums transition-colors',
+                          Number(intervalHours) === h
+                            ? 'border-primary/50 bg-primary/10 text-primary'
+                            : 'border-border text-muted-foreground hover:text-foreground',
+                        )}
+                      >
+                        每{h}小时
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  每小时计划的批次将按轮次聚合在「监控记录」页查看与导出，不会平铺到日常任务列表；建议设较高优先级（如 10）以便及时插队执行。
+                </p>
+              </div>
+            ) : null}
 
             {cadenceType === 'weekly' ? (
               <div className="grid gap-1.5">
@@ -820,20 +913,21 @@ export function ScheduleDialog({
               <ul className="mt-2 grid gap-1.5">
                 {preview.items.map((item, index) => {
                   const weekdayLabel = WEEKDAY_NAME[isoWeekdayOfDateKey(item.runDate)] || ''
+                  const runClock = formatClock(new Date(item.runAtMs).toISOString())
                   return (
                     <li
-                      key={`${item.runDate}-${index}`}
+                      key={`${item.slotKey}-${index}`}
                       className="flex flex-wrap items-center justify-between gap-2 text-[12px] tabular-nums"
                     >
                       <span className="font-medium text-foreground">
-                        {item.runDate} ({weekdayLabel}) {time}
+                        {item.runDate} ({weekdayLabel}) {runClock}
                       </span>
                       {item.windowStart && item.windowEnd ? (
                         <span className="text-muted-foreground">
                           抓取 <strong className="font-medium text-foreground">{item.windowStart}</strong> 00:00
                           {' → '}
                           <strong className="font-medium text-foreground">{item.windowEnd}</strong>{' '}
-                          {item.endsAtRunTime ? `${time}（运行时间）` : '23:59'}
+                          {item.endsAtRunTime ? `${runClock}（运行时间）` : '23:59'}
                         </span>
                       ) : (
                         <span className="text-amber-600">起始日期晚于截止日期，本次将跳过</span>

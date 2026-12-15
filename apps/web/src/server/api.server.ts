@@ -10,6 +10,9 @@ import {
 import {
   createSchedule,
   deleteSchedule,
+  exportScheduleData,
+  getSchedule,
+  listScheduleBatches,
   listSchedules,
   setScheduleEnabled,
   triggerSchedule,
@@ -474,6 +477,7 @@ async function listTasks(pool: any, date: string): Promise<Json> {
     `${taskSelect}
       where t.status in ('pending', 'paused')
         and t.params->>'parentTaskId' is null
+        and coalesce(t.params->>'scheduleCadence', '') <> 'hourly'
         and (to_timestamp(t.scheduled_at_ms / 1000) at time zone $2)::date = $1::date
       order by t.priority asc, t.scheduled_at_ms asc, t.created_ts_ms asc, p.name`,
     [date, TIME_ZONE],
@@ -486,6 +490,7 @@ async function listTasks(pool: any, date: string): Promise<Json> {
     `${taskSelect}
       where t.status in ('running', 'success', 'failed', 'cancelled')
         and t.params->>'parentTaskId' is null
+        and coalesce(t.params->>'scheduleCadence', '') <> 'hourly'
         and (to_timestamp(t.scheduled_at_ms / 1000) at time zone $2)::date = $1::date
       order by coalesce(r.started_ts_ms, t.scheduled_at_ms) asc, t.priority asc, p.name`,
     [date, TIME_ZONE],
@@ -522,6 +527,7 @@ async function listTasks(pool: any, date: string): Promise<Json> {
        left join account_categories c on c.id = coalesce(t.category_id, parent.category_id)
        left join scrape_runs r on r.id = t.run_id
       where t.params->>'parentTaskId' is not null
+        and coalesce(t.params->>'scheduleCadence', parent.params->>'scheduleCadence', '') <> 'hourly'
         and t.status in ('pending', 'paused', 'running')
       order by case t.status when 'running' then 0 when 'pending' then 1 else 2 end,
                t.priority asc, t.scheduled_at_ms asc, t.created_ts_ms asc
@@ -1933,7 +1939,32 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       const triggered = await triggerSchedule(handle.pool, decodeURIComponent(scheduleTriggerMatch[1]));
       return triggered ? json(201, triggered) : fail(404, "周期计划不存在");
     }
+    const scheduleBatchesMatch = path.match(/^\/api\/schedules\/([^/]+)\/batches$/);
+    if (method === "GET" && scheduleBatchesMatch) {
+      const dateParam = url.searchParams.get("date");
+      const limitParam = Number.parseInt(url.searchParams.get("limit") || "", 10);
+      const result = await listScheduleBatches(handle.pool, decodeURIComponent(scheduleBatchesMatch[1]), {
+        date: dateParam,
+        limit: Number.isFinite(limitParam) && limitParam > 0 ? limitParam : undefined,
+      });
+      return result ? json(200, result) : fail(404, "周期计划不存在");
+    }
+    const scheduleExportMatch = path.match(/^\/api\/schedules\/([^/]+)\/export$/);
+    if (method === "GET" && scheduleExportMatch) {
+      const result = await exportScheduleData(handle.pool, decodeURIComponent(scheduleExportMatch[1]), {
+        mode: url.searchParams.get("mode"),
+        batchKey: url.searchParams.get("batchKey"),
+        date: url.searchParams.get("date"),
+        since: url.searchParams.get("since"),
+        until: url.searchParams.get("until"),
+      });
+      return result ? json(200, result) : fail(404, "周期计划不存在");
+    }
     const scheduleMatch = path.match(/^\/api\/schedules\/([^/]+)$/);
+    if (method === "GET" && scheduleMatch) {
+      const schedule = await getSchedule(handle.pool, decodeURIComponent(scheduleMatch[1]));
+      return schedule ? json(200, { schedule }) : fail(404, "周期计划不存在");
+    }
     if (method === "PUT" && scheduleMatch) {
       const body = await readJson(request);
       const schedule = await updateSchedule(handle.pool, decodeURIComponent(scheduleMatch[1]), body);

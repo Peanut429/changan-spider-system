@@ -1,12 +1,16 @@
 export const SCHEDULE_DEFAULT_TIME_ZONE = "Asia/Shanghai";
 
-export type ScheduleCadenceType = "daily" | "weekly" | "monthly";
+export type ScheduleCadenceType = "hourly" | "daily" | "weekly" | "monthly";
 export type ScheduleWindowMode = "fixed_start" | "rolling_days" | "previous_month";
 export type SchedulePlatformMode = "all_active" | "selected";
 
 export type ScheduleCadenceConfig = {
-  /** HH:mm in schedule timezone (00:00 ~ 23:59). */
-  time: string;
+  /** HH:mm in schedule timezone (00:00 ~ 23:59). Used when cadenceType is daily/weekly/monthly. */
+  time?: string;
+  /** 1..24, used when cadenceType === 'hourly'. Defaults to 1 (every hour). */
+  intervalHours?: number;
+  /** 0..59, minute of the hour when cadenceType === 'hourly'. Defaults to 0. */
+  minute?: number;
   /** 1=Monday .. 7=Sunday, used when cadenceType === 'weekly'. */
   weekdays?: number[];
   /** 1..31, used when cadenceType === 'monthly'. Clamped to month's last day for shorter months. */
@@ -65,6 +69,7 @@ export type ScheduleWindow = {
 export type ScheduleOccurrence = {
   runAtMs: number;
   runDate: string;
+  slotKey: string;
   windowStart: string | null;
   windowEnd: string | null;
   windowStartTsMs: number | null;
@@ -194,6 +199,53 @@ export function dateKeyInTimeZone(timeMs: number, timeZone = SCHEDULE_DEFAULT_TI
   return formatDateKeyParts(parts.year, parts.month, parts.day);
 }
 
+/** Format a UTC ms timestamp as YYYY-MM-DDTHH:mm in the given timezone. */
+export function formatHourlySlotKey(timeMs: number, timeZone = SCHEDULE_DEFAULT_TIME_ZONE): string {
+  const parts = zonedParts(timeMs, normalizeScheduleTimeZone(timeZone));
+  return `${formatDateKeyParts(parts.year, parts.month, parts.day)}T${pad2(parts.hour)}:${pad2(parts.minute)}`;
+}
+
+/**
+ * Format the idempotency slot key for a scheduled trigger:
+ * - hourly: YYYY-MM-DDTHH:mm
+ * - daily / weekly / monthly: YYYY-MM-DD
+ */
+export function slotKeyInTimeZone(
+  timeMs: number,
+  cadenceType: ScheduleCadenceType,
+  timeZone = SCHEDULE_DEFAULT_TIME_ZONE,
+): string {
+  if (cadenceType === "hourly") {
+    return formatHourlySlotKey(timeMs, timeZone);
+  }
+  return dateKeyInTimeZone(timeMs, timeZone);
+}
+
+/** Extract YYYY-MM-DD from either a date key (YYYY-MM-DD) or an hourly slot key (YYYY-MM-DDTHH:mm). */
+export function extractDateFromSlotKey(slotKey: string | null | undefined): string | null {
+  const raw = String(slotKey || "").trim();
+  const match = raw.match(/^(\d{4}-\d{2}-\d{2})(?:$|[T\s])/);
+  if (!match) return null;
+  return isValidDateKey(match[1]) ? match[1] : null;
+}
+
+export function resolveHourlyCadence(cadenceConfig?: ScheduleCadenceConfig | null): {
+  intervalHours: number;
+  minute: number;
+} {
+  const rawInterval = cadenceConfig?.intervalHours;
+  const intervalHours = rawInterval === undefined || rawInterval === null ? 1 : Number(rawInterval);
+  if (!Number.isInteger(intervalHours) || intervalHours < 1 || intervalHours > 24) {
+    throw new Error("小时频率间隔必须是 1 ~ 24 之间的整数");
+  }
+  const rawMinute = cadenceConfig?.minute;
+  const minute = rawMinute === undefined || rawMinute === null ? 0 : Number(rawMinute);
+  if (!Number.isInteger(minute) || minute < 0 || minute > 59) {
+    throw new Error("触发分钟必须是 0 ~ 59 之间的整数");
+  }
+  return { intervalHours, minute };
+}
+
 export function parseTimeOfDay(timeText: string): { hour: number; minute: number; normalized: string } {
   const match = String(timeText || "").trim().match(/^(\d{1,2}):(\d{2})$/);
   if (!match) throw new Error("执行时间必须是 HH:mm 格式（例如 09:00）");
@@ -230,28 +282,35 @@ export function normalizeScheduleRule(input: {
 }): NormalizedScheduleRule {
   const timezone = normalizeScheduleTimeZone(input.timezone);
   const cadenceType = String(input.cadenceType || "").trim() as ScheduleCadenceType;
-  if (!["daily", "weekly", "monthly"].includes(cadenceType)) {
-    throw new Error("执行频率只支持每天、每周或每月");
+  if (!["hourly", "daily", "weekly", "monthly"].includes(cadenceType)) {
+    throw new Error("执行频率只支持每小时、每天、每周或每月");
   }
 
   const rawCadence = (input.cadenceConfig && typeof input.cadenceConfig === "object"
     ? input.cadenceConfig
     : {}) as Record<string, unknown>;
-  const { normalized: time } = parseTimeOfDay(String(rawCadence.time ?? "09:00"));
-  const cadenceConfig: ScheduleCadenceConfig = { time };
+  let cadenceConfig: ScheduleCadenceConfig;
 
-  if (cadenceType === "weekly") {
-    const rawWeekdays = Array.isArray(rawCadence.weekdays) ? rawCadence.weekdays : [];
-    const weekdays = [...new Set(rawWeekdays.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n >= 1 && n <= 7))]
-      .sort((a, b) => a - b);
-    if (!weekdays.length) throw new Error("每周执行至少需要选择一个星期");
-    cadenceConfig.weekdays = weekdays;
-  } else if (cadenceType === "monthly") {
-    const rawMonthDays = Array.isArray(rawCadence.monthDays) ? rawCadence.monthDays : [];
-    const monthDays = [...new Set(rawMonthDays.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n >= 1 && n <= 31))]
-      .sort((a, b) => a - b);
-    if (!monthDays.length) throw new Error("每月执行至少需要选择一个日期");
-    cadenceConfig.monthDays = monthDays;
+  if (cadenceType === "hourly") {
+    const { intervalHours, minute } = resolveHourlyCadence(rawCadence as ScheduleCadenceConfig);
+    cadenceConfig = { intervalHours, minute };
+  } else {
+    const { normalized: time } = parseTimeOfDay(String(rawCadence.time ?? "09:00"));
+    cadenceConfig = { time };
+
+    if (cadenceType === "weekly") {
+      const rawWeekdays = Array.isArray(rawCadence.weekdays) ? rawCadence.weekdays : [];
+      const weekdays = [...new Set(rawWeekdays.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n >= 1 && n <= 7))]
+        .sort((a, b) => a - b);
+      if (!weekdays.length) throw new Error("每周执行至少需要选择一个星期");
+      cadenceConfig.weekdays = weekdays;
+    } else if (cadenceType === "monthly") {
+      const rawMonthDays = Array.isArray(rawCadence.monthDays) ? rawCadence.monthDays : [];
+      const monthDays = [...new Set(rawMonthDays.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n >= 1 && n <= 31))]
+        .sort((a, b) => a - b);
+      if (!monthDays.length) throw new Error("每月执行至少需要选择一个日期");
+      cadenceConfig.monthDays = monthDays;
+    }
   }
 
   const windowMode = String(input.windowMode || "").trim() as ScheduleWindowMode;
@@ -366,6 +425,7 @@ export function isCadenceRunDate(
   rule: Pick<ScheduleRule, "cadenceType" | "cadenceConfig">,
   dateKey: string,
 ): boolean {
+  if (rule.cadenceType === "hourly") return true;
   if (rule.cadenceType === "daily") return true;
   if (rule.cadenceType === "weekly") {
     const weekdays = rule.cadenceConfig.weekdays || [];
@@ -392,20 +452,71 @@ export function triggerMsOnDate(
 }
 
 /**
+ * Find the most recent scheduled hourly slot at or before `atMs`.
+ * Used when an hourly schedule is due (including after downtime) so only the
+ * latest matching slot runs without backfilling missed historical hours.
+ */
+export function computeLatestDueHourlySlot(
+  rule: Pick<ScheduleRule, "timezone" | "cadenceConfig">,
+  atMs: number,
+): { runAtMs: number; runDate: string; slotKey: string } {
+  const tz = normalizeScheduleTimeZone(rule.timezone);
+  const { intervalHours, minute } = resolveHourlyCadence(rule.cadenceConfig);
+  const baseDate = dateKeyInTimeZone(atMs, tz);
+
+  for (let offset = 0; offset >= -2; offset--) {
+    const candidate = addDaysToDateKey(baseDate, offset);
+    const { year, month, day } = parseDateKeyParts(candidate);
+    const maxHour = Math.floor(23 / intervalHours) * intervalHours;
+    for (let hour = maxHour; hour >= 0; hour -= intervalHours) {
+      const ms = zonedDateTimeToMs(year, month, day, hour, minute, 0, 0, tz);
+      if (ms <= atMs) {
+        return {
+          runAtMs: ms,
+          runDate: candidate,
+          slotKey: `${candidate}T${pad2(hour)}:${pad2(minute)}`,
+        };
+      }
+    }
+  }
+
+  throw new Error("无法计算当前小时触发槽位");
+}
+
+/**
  * Compute the next trigger timestamp (UTC ms) strictly greater than `afterMs`.
- * If `excludeDate` is provided, that business day is skipped (used to prevent
- * re-triggering on the same day after an earlier run or time edit).
+ * - For daily/weekly/monthly, `excludeDate` skips that business day (YYYY-MM-DD).
+ * - For hourly, `excludeSlot` (or `excludeDate` when formatted as YYYY-MM-DDTHH:mm)
+ *   skips that specific hour slot without skipping the rest of the day.
  */
 export function computeNextRunAtMs(
   rule: ScheduleRule,
   afterMs: number,
-  options: { excludeDate?: string | null } = {},
+  options: { excludeDate?: string | null; excludeSlot?: string | null } = {},
 ): number {
   const normalized = normalizeScheduleRule(rule);
   const tz = normalized.timezone;
-  const { hour, minute } = parseTimeOfDay(normalized.cadenceConfig.time);
   const baseDate = dateKeyInTimeZone(afterMs, tz);
-  const excludeDate = options.excludeDate || null;
+
+  if (normalized.cadenceType === "hourly") {
+    const { intervalHours, minute } = resolveHourlyCadence(normalized.cadenceConfig);
+    const excludeSlot = options.excludeSlot
+      || (options.excludeDate && options.excludeDate.includes("T") ? options.excludeDate : null);
+    for (let offset = 0; offset <= 2; offset++) {
+      const candidate = addDaysToDateKey(baseDate, offset);
+      const { year, month, day } = parseDateKeyParts(candidate);
+      for (let hour = 0; hour < 24; hour += intervalHours) {
+        const slot = `${candidate}T${pad2(hour)}:${pad2(minute)}`;
+        if (excludeSlot && slot === excludeSlot) continue;
+        const ms = zonedDateTimeToMs(year, month, day, hour, minute, 0, 0, tz);
+        if (ms > afterMs) return ms;
+      }
+    }
+    throw new Error("无法计算下一次执行时间");
+  }
+
+  const { hour, minute } = parseTimeOfDay(normalized.cadenceConfig.time || "09:00");
+  const excludeDate = extractDateFromSlotKey(options.excludeDate) || extractDateFromSlotKey(options.excludeSlot);
 
   if (normalized.cadenceType === "daily") {
     for (let offset = 0; offset <= 3; offset++) {
@@ -455,16 +566,23 @@ export function previewScheduleOccurrences(
   rule: ScheduleRule,
   count = 3,
   fromMs = Date.now(),
-  excludeDate?: string | null,
+  excludeDateOrSlot?: string | null,
 ): ScheduleOccurrence[] {
   const normalized = normalizeScheduleRule(rule);
   const results: ScheduleOccurrence[] = [];
   let cursorMs = fromMs;
-  let skipDate: string | null = excludeDate || null;
+  let skipKey: string | null = excludeDateOrSlot || null;
 
   for (let i = 0; i < count; i++) {
-    const runAtMs = computeNextRunAtMs(normalized, cursorMs, { excludeDate: skipDate });
+    const runAtMs = computeNextRunAtMs(
+      normalized,
+      cursorMs,
+      normalized.cadenceType === "hourly"
+        ? { excludeSlot: skipKey }
+        : { excludeDate: skipKey },
+    );
     const runDate = dateKeyInTimeZone(runAtMs, normalized.timezone);
+    const slotKey = slotKeyInTimeZone(runAtMs, normalized.cadenceType, normalized.timezone);
     const window = computeScheduleWindow(
       runDate,
       normalized.windowMode,
@@ -475,6 +593,7 @@ export function previewScheduleOccurrences(
     results.push({
       runAtMs,
       runDate,
+      slotKey,
       windowStart: window?.windowStart ?? null,
       windowEnd: window?.windowEnd ?? null,
       windowStartTsMs: window?.windowStartTsMs ?? null,
@@ -482,7 +601,7 @@ export function previewScheduleOccurrences(
       endsAtRunTime: window?.endsAtRunTime ?? false,
     });
     cursorMs = runAtMs;
-    skipDate = null;
+    skipKey = null;
   }
 
   return results;
@@ -492,6 +611,20 @@ export function formatCadenceSummary(
   cadenceType: ScheduleCadenceType,
   cadenceConfig: ScheduleCadenceConfig,
 ): string {
+  if (cadenceType === "hourly") {
+    let intervalHours = 1;
+    let minute = 0;
+    try {
+      const resolved = resolveHourlyCadence(cadenceConfig);
+      intervalHours = resolved.intervalHours;
+      minute = resolved.minute;
+    } catch {
+      intervalHours = Number(cadenceConfig.intervalHours || 1) || 1;
+      minute = Number(cadenceConfig.minute || 0) || 0;
+    }
+    const prefix = intervalHours === 1 ? "每小时" : `每 ${intervalHours} 小时`;
+    return minute === 0 ? `${prefix}整点` : `${prefix} :${pad2(minute)}`;
+  }
   const time = cadenceConfig.time || "09:00";
   if (cadenceType === "daily") return `每天 ${time}`;
   if (cadenceType === "weekly") {
@@ -540,7 +673,9 @@ export function buildDefaultScheduleName(
   windowMode: ScheduleWindowMode,
   windowConfig: ScheduleWindowConfig,
 ): string {
+  const intervalHours = Number(cadenceConfig.intervalHours || 1) || 1;
   const cadenceLabel =
+    cadenceType === "hourly" ? (intervalHours === 1 ? "每小时" : `每${intervalHours}小时`) :
     cadenceType === "daily" ? "每日" :
     cadenceType === "weekly" ? "每周" :
     "每月";

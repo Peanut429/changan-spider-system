@@ -3,9 +3,11 @@ import type { Pool, PoolClient } from "pg";
 import {
   SCHEDULE_DEFAULT_TIME_ZONE,
   addDaysToDateKey,
+  computeLatestDueHourlySlot,
   computeNextRunAtMs,
   computeScheduleWindow,
   dateKeyInTimeZone,
+  formatHourlySlotKey,
   isCadenceRunDate,
   normalizeScheduleRule,
   resolveEndOffsetDays,
@@ -38,6 +40,7 @@ export type TriggerScheduleNowResult = {
   scheduleId: string;
   scheduleName: string;
   runDate: string;
+  batchKey: string;
   windowStart: string;
   windowEnd: string;
   windowEndTsMs: number;
@@ -120,21 +123,27 @@ async function insertTasksForSchedule(
   row: ScheduleDbRow,
   rule: NormalizedScheduleRule,
   runDate: string,
+  slotKey: string,
   nowMs: number,
   triggerMode: "auto" | "manual",
 ): Promise<{
   taskIds: string[];
+  batchKey: string;
   windowStart: string;
   windowEnd: string;
   windowEndTsMs: number;
   endsAtRunTime: boolean;
   error: string | null;
 }> {
+  const batchKey = triggerMode === "auto"
+    ? slotKey
+    : `manual-${formatHourlySlotKey(nowMs, rule.timezone)}-${randomUUID().slice(0, 6)}`;
   const window = computeScheduleWindow(runDate, rule.windowMode, rule.windowConfig, rule.timezone, { runAtMs: nowMs });
   if (!window) {
     const endDate = addDaysToDateKey(runDate, resolveEndOffsetDays(rule.windowConfig));
     return {
       taskIds: [],
+      batchKey,
       windowStart: "",
       windowEnd: "",
       windowEndTsMs: 0,
@@ -154,6 +163,7 @@ async function insertTasksForSchedule(
     const label = row.category_name || row.category_id;
     return {
       taskIds: [],
+      batchKey,
       windowStart: window.windowStart,
       windowEnd: window.windowEnd,
       windowEndTsMs: window.windowEndTsMs,
@@ -173,11 +183,13 @@ async function insertTasksForSchedule(
     windowEndTsMs: window.windowEndTsMs,
     scheduleId: row.id,
     scheduleName: row.name,
+    scheduleCadence: rule.cadenceType,
+    scheduleBatchKey: batchKey,
     scheduleTrigger: triggerMode,
   };
   const paramsJson = JSON.stringify(params);
   const priority = Number(row.priority ?? 100);
-  const scheduleRunDate = triggerMode === "auto" ? runDate : null;
+  const scheduleRunDate = triggerMode === "auto" ? slotKey : null;
   const taskIds: string[] = [];
 
   for (const platform of targetPlatforms) {
@@ -219,6 +231,7 @@ async function insertTasksForSchedule(
 
   return {
     taskIds,
+    batchKey,
     windowStart: window.windowStart,
     windowEnd: window.windowEnd,
     windowEndTsMs: window.windowEndTsMs,
@@ -251,6 +264,117 @@ async function processOneDueSchedule(pool: Pool, nowMs: number): Promise<Materia
     const row = selected.rows[0] as ScheduleDbRow;
     const rule = rowToRule(row);
     const dueMs = Number(row.next_run_at_ms);
+
+    if (rule.cadenceType === "hourly") {
+      const latestDue = computeLatestDueHourlySlot(rule, nowMs);
+      const nextRunAtMs = computeNextRunAtMs(rule, nowMs, { excludeSlot: latestDue.slotKey });
+
+      if (row.last_run_date === latestDue.slotKey) {
+        const skippedReason = `${latestDue.slotKey} 已触发过，跳过重复生成`;
+        await client.query(
+          `update task_schedules
+              set next_run_at_ms = $2,
+                  updated_ts_ms = $3
+            where id = $1`,
+          [row.id, nextRunAtMs, nowMs],
+        );
+        await client.query("commit");
+        return {
+          scheduleId: row.id,
+          scheduleName: row.name,
+          runDate: null,
+          createdTaskIds: [],
+          skippedReason,
+          nextRunAtMs,
+        };
+      }
+
+      // Guard against pile-up: if this hourly schedule still has active primary
+      // tasks pending or running, skip this slot and retry on the next hour.
+      const activeTasks = await client.query(
+        `select count(*)::int as cnt
+           from scrape_tasks
+          where schedule_id = $1
+            and params->>'parentTaskId' is null
+            and status in ('pending', 'running')`,
+        [row.id],
+      );
+      if (Number(activeTasks.rows[0]?.cnt || 0) > 0) {
+        const skippedReason = `上一轮仍有 ${activeTasks.rows[0].cnt} 个任务未完成，跳过本轮（${latestDue.slotKey}）以防堆积`;
+        await client.query(
+          `update task_schedules
+              set next_run_at_ms = $2,
+                  last_error = $3,
+                  updated_ts_ms = $4
+            where id = $1`,
+          [row.id, nextRunAtMs, skippedReason, nowMs],
+        );
+        await client.query("commit");
+        return {
+          scheduleId: row.id,
+          scheduleName: row.name,
+          runDate: latestDue.slotKey,
+          createdTaskIds: [],
+          skippedReason,
+          nextRunAtMs,
+        };
+      }
+
+      const outcome = await insertTasksForSchedule(
+        client,
+        row,
+        rule,
+        latestDue.runDate,
+        latestDue.slotKey,
+        nowMs,
+        "auto",
+      );
+
+      if (outcome.error) {
+        await client.query(
+          `update task_schedules
+              set next_run_at_ms = $2,
+                  last_triggered_at_ms = $3,
+                  last_run_date = $4,
+                  last_task_count = 0,
+                  last_error = $5,
+                  updated_ts_ms = $3
+            where id = $1`,
+          [row.id, nextRunAtMs, nowMs, latestDue.slotKey, outcome.error],
+        );
+        await client.query("commit");
+        return {
+          scheduleId: row.id,
+          scheduleName: row.name,
+          runDate: latestDue.slotKey,
+          createdTaskIds: [],
+          skippedReason: outcome.error,
+          nextRunAtMs,
+        };
+      }
+
+      await client.query(
+        `update task_schedules
+            set next_run_at_ms = $2,
+                last_triggered_at_ms = $3,
+                last_run_date = $4,
+                last_task_count = $5,
+                last_error = null,
+                updated_ts_ms = $3
+          where id = $1`,
+        [row.id, nextRunAtMs, nowMs, latestDue.slotKey, outcome.taskIds.length],
+      );
+      await client.query("commit");
+      return {
+        scheduleId: row.id,
+        scheduleName: row.name,
+        runDate: latestDue.slotKey,
+        createdTaskIds: outcome.taskIds,
+        skippedReason: null,
+        nextRunAtMs,
+      };
+    }
+
     const dueDate = dateKeyInTimeZone(dueMs, rule.timezone);
     const todayDate = dateKeyInTimeZone(nowMs, rule.timezone);
 
@@ -270,7 +394,7 @@ async function processOneDueSchedule(pool: Pool, nowMs: number): Promise<Materia
     } else if (dueDate < todayDate) {
       const todayIsScheduled = isCadenceRunDate(rule, todayDate);
       const todayTriggerPassed = todayIsScheduled
-        && triggerMsOnDate(todayDate, rule.cadenceConfig.time, rule.timezone) <= nowMs;
+        && triggerMsOnDate(todayDate, rule.cadenceConfig.time || "09:00", rule.timezone) <= nowMs;
       if (todayTriggerPassed && row.last_run_date !== todayDate) {
         runDateToExecute = todayDate;
       } else {
@@ -301,7 +425,7 @@ async function processOneDueSchedule(pool: Pool, nowMs: number): Promise<Materia
       };
     }
 
-    const outcome = await insertTasksForSchedule(client, row, rule, runDateToExecute, nowMs, "auto");
+    const outcome = await insertTasksForSchedule(client, row, rule, runDateToExecute, runDateToExecute, nowMs, "auto");
     const nextRunAtMs = computeNextRunAtMs(rule, nowMs, { excludeDate: runDateToExecute });
 
     if (outcome.error) {
@@ -421,7 +545,7 @@ export async function triggerScheduleNow(
     const row = selected.rows[0] as ScheduleDbRow;
     const rule = rowToRule(row);
     const runDate = dateKeyInTimeZone(nowMs, rule.timezone);
-    const outcome = await insertTasksForSchedule(client, row, rule, runDate, nowMs, "manual");
+    const outcome = await insertTasksForSchedule(client, row, rule, runDate, runDate, nowMs, "manual");
     if (outcome.error) {
       await client.query("rollback");
       throw new Error(outcome.error);
@@ -442,6 +566,7 @@ export async function triggerScheduleNow(
       scheduleId: row.id,
       scheduleName: row.name,
       runDate,
+      batchKey: outcome.batchKey,
       windowStart: outcome.windowStart,
       windowEnd: outcome.windowEnd,
       windowEndTsMs: outcome.windowEndTsMs,

@@ -501,12 +501,14 @@ export type CreateCommentJobInput = {
   includeZeroComments?: boolean
 }
 
-export type ScheduleCadenceType = 'daily' | 'weekly' | 'monthly'
+export type ScheduleCadenceType = 'hourly' | 'daily' | 'weekly' | 'monthly'
 export type ScheduleWindowMode = 'fixed_start' | 'rolling_days' | 'previous_month'
 export type SchedulePlatformMode = 'all_active' | 'selected'
 
 export type ScheduleCadenceConfig = {
-  time: string
+  time?: string
+  intervalHours?: number
+  minute?: number
   weekdays?: number[]
   monthDays?: number[]
 }
@@ -539,6 +541,7 @@ export type TaskSchedule = {
   nextWindowEndsAtRunTime?: boolean
   lastTriggeredAt: string | null
   lastRunDate: string | null
+  lastRunSlot?: string | null
   lastTaskCount: number
   lastError: string | null
   activePlatformCount: number
@@ -571,6 +574,7 @@ export type TriggerScheduleResponse = {
     scheduleId: string
     scheduleName: string
     runDate: string
+    batchKey?: string
     windowStart: string
     windowEnd: string
     windowEndTsMs?: number
@@ -578,4 +582,103 @@ export type TriggerScheduleResponse = {
     taskIds: string[]
   }
   schedule: TaskSchedule
+}
+
+export type ScheduleBatchTask = {
+  id: string
+  platformId: string
+  platformCode: string
+  platformName: string
+  status: string
+  runStatus: string | null
+  totalAccounts: number
+  successAccounts: number
+  failedAccounts: number
+  runningAccounts: number
+  pendingAccounts: number
+  contentCount: number
+  runStartedAt: string | null
+  runFinishedAt: string | null
+  lastError: string | null
+}
+
+export type ScheduleBatch = {
+  batchKey: string
+  date: string
+  batchLabel: string
+  triggerMode: 'auto' | 'manual'
+  triggeredAt: string | null
+  windowSince: string | null
+  windowUntil: string | null
+  status: string
+  platformCount: number
+  completedPlatformCount: number
+  totalAccounts: number
+  successAccounts: number
+  failedAccounts: number
+  runningAccounts: number
+  pendingAccounts: number
+  contentCount: number
+  startedAt: string | null
+  finishedAt: string | null
+  tasks: ScheduleBatchTask[]
+}
+
+export type ScheduleBatchesResponse = {
+  schedule: TaskSchedule
+  date: string | null
+  availableDates: string[]
+  batches: ScheduleBatch[]
+}
+
+export type ScheduleExportAccount = {
+  batchKey: string
+  batchTime: string
+  triggerMode: 'auto' | 'manual'
+  windowSince: string | null
+  windowUntil: string | null
+  platformCode: string
+  platformName: string
+  accountId: string
+  handle: string
+  displayName: string | null
+  profileUrl: string
+  accountType: string
+  status: string
+  followersCount: number | null
+  followingCount: number | null
+  postsCount: number | null
+  contentCountInWindow: number | null
+  capturedAt: string | null
+  errorMessage: string | null
+}
+
+export type ScheduleExportContent = {
+  batchKey: string
+  batchTime: string
+  platformCode: string
+  platformName: string
+  accountHandle: string
+  contentType: string | null
+  title: string | null
+  summary: string | null
+  url: string
+  publishTime: string | null
+  playCount: number | null
+  readCount: number | null
+  exposureCount: number | null
+  likeCount: number | null
+  commentCount: number | null
+  shareCount: number | null
+  collectCount: number | null
+  capturedAt: string | null
+}
+
+export type ScheduleExportResponse = {
+  schedule: TaskSchedule
+  mode: 'batch' | 'summary'
+  scopeLabel: string
+  batchCount: number
+  accounts: ScheduleExportAccount[]
+  contents: ScheduleExportContent[]
 }

@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
-import { CalendarClock, CalendarDays, CircleX, History, ListTodo, LoaderCircle, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Trash2, UsersRound } from 'lucide-react'
+import { Activity, CalendarClock, CalendarDays, CircleX, History, ListTodo, LoaderCircle, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Trash2, UsersRound } from 'lucide-react'
 import { motion, useReducedMotion } from 'motion/react'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { format } from 'date-fns'
@@ -836,6 +836,10 @@ function TasksPage() {
     () => (schedulesQuery.data?.schedules ?? []).filter((item) => item.enabled).length,
     [schedulesQuery.data],
   )
+  const activeHourlySchedules = useMemo(
+    () => (schedulesQuery.data?.schedules ?? []).filter((item) => item.cadenceType === 'hourly' && item.enabled),
+    [schedulesQuery.data],
+  )
   const selectedDate = useMemo(() => dateFromKey(date), [date])
   // The list can sit on a cached ?date= from an old link; the create dialog
   // must not inherit it, so today is computed here and passed down explicitly.
@@ -1012,6 +1016,24 @@ function TasksPage() {
         <Button variant="outline" size="icon" aria-label="刷新" onClick={refresh}>
           <RefreshCw className={query.isFetching ? 'size-4 animate-spin' : 'size-4 transition-transform duration-300 group-hover/button:rotate-90'} />
         </Button>
+        {activeHourlySchedules.length === 1 ? (
+          <Button variant="outline" asChild className="gap-1.5 border-primary/40 text-primary hover:bg-primary/5">
+            <Link to="/tasks/schedules/$scheduleId" params={{ scheduleId: activeHourlySchedules[0].id }}>
+              <Activity className="size-3.5" />
+              <span>小时监控</span>
+            </Link>
+          </Button>
+        ) : activeHourlySchedules.length > 1 ? (
+          <Button variant="outline" asChild className="gap-1.5 border-primary/40 text-primary hover:bg-primary/5">
+            <Link to="/tasks/schedules">
+              <Activity className="size-3.5" />
+              <span>小时监控</span>
+              <span className="rounded bg-primary/12 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-primary">
+                {activeHourlySchedules.length}
+              </span>
+            </Link>
+          </Button>
+        ) : null}
         <Button variant="outline" asChild className="gap-1.5">
           <Link to="/tasks/schedules">
             <Repeat className="size-3.5" />

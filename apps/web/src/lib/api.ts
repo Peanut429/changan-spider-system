@@ -17,6 +17,8 @@ import type {
   CommentJob,
   CommentJobListResponse,
   CreateCommentJobInput,
+  ScheduleBatchesResponse,
+  ScheduleExportResponse,
   ScheduleInput,
   ScheduleListResponse,
   TaskSchedule,
@@ -308,4 +310,36 @@ export function deleteSchedule(id: string) {
   return request<{ ok: boolean; id: string }>(`/api/schedules/${encodeURIComponent(id)}`, {
     method: 'DELETE',
   })
+}
+
+export function getSchedule(id: string) {
+  return request<{ schedule: TaskSchedule }>(`/api/schedules/${encodeURIComponent(id)}`)
+}
+
+export function getScheduleBatches(
+  id: string,
+  options: { date?: string; limit?: number } = {},
+) {
+  const params = new URLSearchParams()
+  if (options.date) params.set('date', options.date)
+  if (options.limit) params.set('limit', String(options.limit))
+  const query = params.toString()
+  return request<ScheduleBatchesResponse>(
+    `/api/schedules/${encodeURIComponent(id)}/batches${query ? `?${query}` : ''}`,
+  )
+}
+
+export function getScheduleExport(
+  id: string,
+  options: { mode: 'batch' | 'summary'; batchKey?: string; date?: string; since?: string; until?: string },
+) {
+  const params = new URLSearchParams()
+  params.set('mode', options.mode)
+  if (options.batchKey) params.set('batchKey', options.batchKey)
+  if (options.date) params.set('date', options.date)
+  if (options.since) params.set('since', options.since)
+  if (options.until) params.set('until', options.until)
+  return request<ScheduleExportResponse>(
+    `/api/schedules/${encodeURIComponent(id)}/export?${params.toString()}`,
+  )
 }

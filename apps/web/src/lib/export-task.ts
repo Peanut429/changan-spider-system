@@ -46,7 +46,10 @@ export async function downloadTaskExcel({
 
   const since = String(task.params.since || task.windowSince?.slice(0, 10) || '')
   const until = String(task.params.until || task.windowUntil?.slice(0, 10) || '')
-  const safeName = `${task.platformName}_${task.accountType || '全部账号'}_${since}_${until}`
+  const batchTime = task.windowUntil ? formatExportDateTime(task.windowUntil) : ''
+  const isIntraDay = Boolean(batchTime && !batchTime.endsWith('23:59:59'))
+  const untilPart = isIntraDay ? batchTime.slice(0, 16).replace(' ', '_') : until
+  const safeName = `${task.platformName}_${task.accountType || '全部账号'}_${since}_${untilPart}`
     .replace(/[\\/:*?"<>|]/g, '_')
   XLSX.writeFile(workbook, `${safeName}.xlsx`, { compression: true })
 }

@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   CalendarClock,
@@ -235,7 +236,7 @@ function TaskSchedulesPage() {
     <ConsolePage>
       <ConsoleBar
         title="周期计划"
-        description="按每天、每周或每月到点自动创建抓取任务；中途修改或停用只影响未生成的未来批次。"
+        description="按每小时、每天、每周或每月到点自动创建抓取任务；中途修改或停用只影响未生成的未来批次。"
       >
         <Button variant="outline" asChild className="gap-1.5">
           <Link to="/tasks" search={{ date: todayKey() }}>
@@ -341,12 +342,24 @@ function TaskSchedulesPage() {
                       </td>
                       <td data-label="计划名称">
                         <div className="flex flex-col gap-0.5">
-                          <span className={schedule.enabled ? 'font-medium text-foreground' : 'font-medium text-muted-foreground'}>
-                            {schedule.name}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Link
+                              to="/tasks/schedules/$scheduleId"
+                              params={{ scheduleId: schedule.id }}
+                              className={schedule.enabled ? 'font-medium text-foreground hover:text-primary hover:underline' : 'font-medium text-muted-foreground hover:text-foreground hover:underline'}
+                            >
+                              {schedule.name}
+                            </Link>
+                            {schedule.cadenceType === 'hourly' ? (
+                              <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10.5px] font-medium text-primary">
+                                独立监控页
+                              </span>
+                            ) : null}
+                          </div>
                           <span className="text-[11px] text-muted-foreground">
                             {schedule.priority !== 100 ? `优先级 ${schedule.priority}` : '默认优先级'}
                             {schedule.taskLimit > 0 ? ` · 上限 ${schedule.taskLimit}` : ''}
+                            {schedule.cadenceType === 'hourly' ? ' · 不平铺至日常任务列表' : ''}
                           </span>
                         </div>
                       </td>
@@ -381,7 +394,7 @@ function TaskSchedulesPage() {
                             </span>
                             <span className="text-[11px] tabular-nums text-muted-foreground">
                               {schedule.nextWindowStart && schedule.nextWindowEnd
-                                ? `${schedule.nextWindowStart} → ${schedule.nextWindowEnd}${schedule.nextWindowEndsAtRunTime ? ` ${schedule.cadenceConfig.time}` : ''}`
+                                ? `${schedule.nextWindowStart} → ${schedule.nextWindowEnd}${schedule.nextWindowEndsAtRunTime ? ` ${formatClock(schedule.nextRunAt)}` : ''}`
                                 : '起始日期未到，将跳过'}
                             </span>
                           </div>
@@ -406,7 +419,18 @@ function TaskSchedulesPage() {
                             <span className="cx-window">{formatDateTime(schedule.lastTriggeredAt)}</span>
                             <span className="text-[11px] text-muted-foreground">
                               生成 {schedule.lastTaskCount} 个任务
-                              {schedule.lastRunDate ? (
+                              {schedule.cadenceType === 'hourly' ? (
+                                <>
+                                  {' · '}
+                                  <Link
+                                    className="cx-link"
+                                    to="/tasks/schedules/$scheduleId"
+                                    params={{ scheduleId: schedule.id }}
+                                  >
+                                    查看记录
+                                  </Link>
+                                </>
+                              ) : schedule.lastRunDate ? (
                                 <>
                                   {' · '}
                                   <Link
@@ -426,6 +450,15 @@ function TaskSchedulesPage() {
                       </td>
                       <td data-label="操作" className="cx-right">
                         <div className="cx-row-actions">
+                          <Link
+                            to="/tasks/schedules/$scheduleId"
+                            params={{ scheduleId: schedule.id }}
+                            className="cx-link"
+                            title="按抓取轮次查看聚合状态与导出合并 Excel"
+                          >
+                            <Activity className="size-3.5" />
+                            监控记录
+                          </Link>
                           <TriggerScheduleButton
                             schedule={schedule}
                             onTrigger={handleTrigger}
@@ -463,7 +496,7 @@ function TaskSchedulesPage() {
               <div className="cx-empty-body">
                 <p className="cx-empty-title">还没有周期计划</p>
                 <p className="cx-empty-hint">
-                  点击右上角「新建周期计划」，配置每天、每周或每月规则，到点后会自动生成抓取任务。
+                  点击右上角「新建周期计划」，配置每小时、每天、每周或每月规则，到点后会自动生成抓取任务。
                 </p>
               </div>
             </div>
