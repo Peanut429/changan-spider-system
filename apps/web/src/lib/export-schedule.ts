@@ -1,4 +1,4 @@
-import { exportNumber, exportText, formatExportDateTime } from './export-format'
+import { exportAccountName, exportNumber, exportText, formatExportDateTime } from './export-format'
 import type { ScheduleExportResponse } from './types'
 
 function accountStatusText(status: string): string {
@@ -25,19 +25,18 @@ export async function downloadScheduleExcel(data: ScheduleExportResponse) {
 
   const accountHeaders = isSummary
     ? [
-        '抓取轮次', '触发方式', '平台', '账号', '显示名', '主页链接', '账号类型',
+        '抓取轮次', '触发方式', '平台', '账号', '主页链接', '账号类型',
         '状态', '粉丝数', '关注数', '总帖子数', '窗口内帖子数', '采集时间', '错误信息',
       ]
     : [
-        '平台', '账号', '显示名', '主页链接', '账号类型',
+        '平台', '账号', '主页链接', '账号类型',
         '状态', '粉丝数', '关注数', '总帖子数', '窗口内帖子数', '采集时间', '错误信息',
       ]
 
   const accountRows = data.accounts.map((row) => {
     const base = [
       exportText(row.platformCode),
-      exportText(row.handle),
-      exportText(row.displayName),
+      exportAccountName(row.displayName, row.handle),
       exportText(row.profileUrl),
       exportText(row.accountType),
       exportText(accountStatusText(row.status)),
@@ -56,11 +55,11 @@ export async function downloadScheduleExcel(data: ScheduleExportResponse) {
   const accountSheet = XLSX.utils.aoa_to_sheet([accountHeaders, ...accountRows])
   accountSheet['!cols'] = isSummary
     ? [
-        { wch: 18 }, { wch: 8 }, { wch: 12 }, { wch: 24 }, { wch: 22 }, { wch: 46 }, { wch: 14 },
+        { wch: 18 }, { wch: 8 }, { wch: 12 }, { wch: 26 }, { wch: 46 }, { wch: 14 },
         { wch: 10 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 20 }, { wch: 30 },
       ]
     : [
-        { wch: 12 }, { wch: 24 }, { wch: 22 }, { wch: 46 }, { wch: 14 },
+        { wch: 12 }, { wch: 26 }, { wch: 46 }, { wch: 14 },
         { wch: 10 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 20 }, { wch: 30 },
       ]
   XLSX.utils.book_append_sheet(workbook, accountSheet, '账号数据')
@@ -78,7 +77,7 @@ export async function downloadScheduleExcel(data: ScheduleExportResponse) {
   const postRows = data.contents.map((row) => {
     const base = [
       exportText(row.platformCode),
-      exportText(row.accountHandle),
+      exportAccountName(row.accountDisplayName, row.accountHandle),
       exportText(row.contentType),
       exportText(row.title),
       exportText(row.summary),

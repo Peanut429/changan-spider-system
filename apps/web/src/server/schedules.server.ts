@@ -1010,7 +1010,7 @@ export async function exportScheduleData(
     const cmResult = await pool.query(
       `select m.run_id, m.account_id, m.content_id,
               p.code as platform_code, p.name as platform_name,
-              a.handle as account_handle,
+              a.handle as account_handle, a.display_name as account_display_name,
               c.content_type, c.title, c.content_summary, c.url, c.publish_ts_ms,
               m.play_count, m.read_count, m.exposure_count,
               m.like_count, m.comment_count, m.share_count, m.collect_count,
@@ -1034,6 +1034,7 @@ export async function exportScheduleData(
         platformCode: row.platform_code,
         platformName: row.platform_name,
         accountHandle: row.account_handle,
+        accountDisplayName: row.account_display_name || null,
         contentType: row.content_type || null,
         title: row.title || null,
         summary: row.content_summary || null,

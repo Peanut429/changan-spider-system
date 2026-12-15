@@ -211,6 +211,7 @@ export type TaskContent = {
   runId: string
   accountId: string
   accountHandle: string
+  accountDisplayName?: string | null
 }
 
 export type TaskCoverage = {
@@ -659,6 +660,7 @@ export type ScheduleExportContent = {
   platformCode: string
   platformName: string
   accountHandle: string
+  accountDisplayName?: string | null
   contentType: string | null
   title: string | null
   summary: string | null

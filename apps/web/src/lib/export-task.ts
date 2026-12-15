@@ -1,4 +1,4 @@
-import { exportNumber, exportText, formatExportDateTime } from './export-format'
+import { exportAccountName, exportNumber, exportText, formatExportDateTime } from './export-format'
 import type { Task, TaskAccount, TaskContent } from './types'
 
 export async function downloadTaskExcel({
@@ -12,10 +12,13 @@ export async function downloadTaskExcel({
 }) {
   const XLSX = await import('xlsx')
   const workbook = XLSX.utils.book_new()
+  const accountDisplayNameById = new Map(
+    accounts.map((account) => [account.accountId, account.displayName]),
+  )
 
   const accountHeaders = ['平台', '账号', '主页链接', '账号类型', '粉丝数', '关注数', '帖子数']
   const accountRows = accounts.map((account) => [
-    exportText(task.platformCode), exportText(account.handle), exportText(account.profileUrl),
+    exportText(task.platformCode), exportAccountName(account.displayName, account.handle), exportText(account.profileUrl),
     exportText(task.accountType), exportNumber(account.followersCount), exportNumber(account.followingCount),
     exportNumber(account.postsCount),
   ])
@@ -30,7 +33,9 @@ export async function downloadTaskExcel({
     '播放数', '阅读数', '曝光数', '点赞数', '评论数', '转发数', '收藏数',
   ]
   const postRows = contents.map((content) => [
-    exportText(task.platformCode), exportText(content.accountHandle), exportText(content.contentType),
+    exportText(task.platformCode),
+    exportAccountName(content.accountDisplayName ?? accountDisplayNameById.get(content.accountId), content.accountHandle),
+    exportText(content.contentType),
     exportText(content.title), exportText(content.summary), exportText(content.url),
     formatExportDateTime(content.publishTime),
     exportNumber(content.playCount), exportNumber(content.readCount), exportNumber(content.exposureCount),

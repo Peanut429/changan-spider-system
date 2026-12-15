@@ -878,7 +878,7 @@ async function loadTaskCoverage(pool: any, task: any): Promise<Json> {
               m.play_count, m.like_count, m.comment_count, m.share_count,
               m.collect_count, m.read_count, m.exposure_count, m.error_message,
               to_char(to_timestamp(m.captured_ts_ms/1000) at time zone 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS') as captured_at,
-              c.account_id, m.run_id, a.handle as account_handle
+              c.account_id, m.run_id, a.handle as account_handle, a.display_name as account_display_name
          from content_daily_metrics m
          join social_contents c on c.id = m.content_id
          join social_accounts a on a.id = c.account_id
@@ -908,6 +908,7 @@ async function loadTaskCoverage(pool: any, task: any): Promise<Json> {
         runId: row.run_id,
         accountId: row.account_id,
         accountHandle: row.account_handle,
+        accountDisplayName: row.account_display_name || null,
       }));
   }
 

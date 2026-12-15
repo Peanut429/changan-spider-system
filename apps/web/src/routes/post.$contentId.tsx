@@ -15,6 +15,7 @@ import { toast } from 'sonner'
 
 import { getPostDetail } from '@/lib/api'
 import { downloadCommentsExcel } from '@/lib/export-comments'
+import { exportAccountName } from '@/lib/export-format'
 import { formatDateTime, formatFullDateTime, formatNumber } from '@/lib/format'
 import type { PostComment } from '@/lib/types'
 import { ConsoleBar } from '@/components/console/console-bar'
@@ -147,9 +148,10 @@ function PostDetailPage() {
     if (!post || !ordered.length) return
     setExporting(true)
     try {
+      const accountName = exportAccountName(post.account.displayName, post.account.handle)
       await downloadCommentsExcel({
         platformName: post.platformName,
-        accountHandle: post.account.handle,
+        accountHandle: accountName,
         rows: ordered.map((comment) => ({
           postTitle: post.title,
           postUrl: post.url,
@@ -165,7 +167,7 @@ function PostDetailPage() {
           createdAt: comment.createdAt,
           isReply: Boolean(comment.parentCommentId),
         })),
-        fileBaseName: `${post.platformName}_${post.account.handle}_${post.title || post.externalContentId || post.id}_评论`,
+        fileBaseName: `${post.platformName}_${accountName}_${post.title || post.externalContentId || post.id}_评论`,
       })
       toast.success(`已导出 ${ordered.length} 条评论`)
     } catch (error) {

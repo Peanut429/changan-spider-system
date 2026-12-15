@@ -19,6 +19,7 @@ import { toast } from 'sonner'
 
 import { getAccountComments, getAccountPosts } from '@/lib/api'
 import { downloadCommentsExcel } from '@/lib/export-comments'
+import { exportAccountName } from '@/lib/export-format'
 import { dateKeyFromDate, formatDateTime, formatNumber, todayKey } from '@/lib/format'
 import type { AccountPost } from '@/lib/types'
 import { ConsoleBar } from '@/components/console/console-bar'
@@ -207,9 +208,10 @@ function AccountDetailPage() {
         since: since || undefined,
         until: until || undefined,
       })
+      const accountName = exportAccountName(data.account.displayName, data.account.handle)
       await downloadCommentsExcel({
         platformName: data.account.platformName,
-        accountHandle: data.account.handle,
+        accountHandle: accountName,
         rows: comments.comments.map((comment) => ({
           postTitle: comment.postTitle,
           postUrl: comment.postUrl,
@@ -225,7 +227,7 @@ function AccountDetailPage() {
           createdAt: comment.createdAt,
           isReply: Boolean(comment.parentCommentId),
         })),
-        fileBaseName: `${data.account.platformName}_${data.account.handle}_评论_${since || '全部'}_${until || '全部'}`,
+        fileBaseName: `${data.account.platformName}_${accountName}_评论_${since || '全部'}_${until || '全部'}`,
       })
       toast.success(
         comments.truncated
