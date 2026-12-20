@@ -2,6 +2,11 @@
 
 ## 当前进度
 
+- 2026-12-10 总部 CHANGAN 2026-11 评论抓取（Facebook + LinkedIn，不建任务、直接写库）：
+  - 范围：总部分类下 CHANGAN 的 FB `changanautomobile`（account-b8c4407b）与 LI `changan-automobile`（account-9ed8f93c），帖子发布时间 2026-11-01 ~ 2026-11-30，共 44 篇（FB 35 / LI 9）。
+  - 做法：`comment:run` 不支持 FB/LI，改用 ego-browser（用户登录态）跑一次性脚本 `work/nov-comments/`：FB 解析 `/api/graph` 响应（含排序切换、查看更多评论、展开回复），LI 用 voyager GraphQL replay（`voyagerSocialDashComments.<hash>`，含回复游标翻页），再由 `insert.mjs` 按评论 id upsert 进生产 `comment` 表（带帖子归属 + 11 月窗口校验，防串号）。
+  - 结果：入库 94 条（FB 83 / LI 11），LI 与指标 11/11 完全一致；FB 指标合计 224、入库 83，差额是被 FB 隐藏/筛除的评论（实测计数器 30 的 reel 页面只渲染 7 条、计数器 39 的分享帖页面显示「还没有任何评论哦」）。逐帖明细见 `work/nov-comments/REPORT.md`。
+
 - 2026-12-09 账号主页链接唯一化改造 + 生产库存量数据安全清洗：
   - 新增共用规范化模块 `packages/db/src/account-url.ts`（`normalizeAccountUrl`）：仅 Facebook `/profile.php?id=...` 保留 `id` 参数，其余平台全部剥离 query 与子 tab（如 LinkedIn `/posts/?feedView=all`、TikTok `?lang=en`），除 YouTube `/channel/UC...` 区分大小写外统一小写，`handle` 由规范化链接唯一推导。
   - `social_accounts` 新增 `canonical_url` 列与唯一索引 `uq_social_accounts_platform_canonical_url(platform_id, canonical_url)`（保留原 `(platform_id, handle)` 索引，向后兼容线上未更新的旧爬虫）。
@@ -27,6 +32,7 @@
 
 ## 待办
 
+- FB 评论只能抓到页面渲染出来的部分（计数器含被平台隐藏的评论），要更多得换别的取数口子（如移动端 / mbasic），目前没有方案。
 - **远程服务器还没更新 crawler 代码**，不打补丁的话每天的任务照样抓空粉丝数（12-08 已经中招）。
 - 12-04 ~ 12-06 的 YouTube 粉丝数仍是空的，需要同法回填（重抓后 update）。
 - YouTube 视频数（`postsText` / `posts_count`）从 12-04 起也不对（裸数字或空），本次按要求没修。
@@ -39,6 +45,8 @@
 
 ## 踩过的坑
 
+- FB/LI 评论没有官方接口：`comment:run` 只支持 IG/TikTok/YouTube/X。临时补数据靠 `work/nov-comments/`（ego-browser + 生产库直写）；`insert.mjs` 必须校验帖子归属和月份窗口，否则拿别的账号的帖子试跑会写进错账号（本次就误写过 3 行，已删）。
+- FB 帖子页的评论按钮/排序按钮经常在视口外，DOM click 不一定生效；排序要真的切到「由新到旧」，否则只拿到「最相关」那几条。判增长要用抓到的评论数，不要用 DOM 里的 article 数（虚拟列表会回收）。
 - `error_code` 为空 != 抓到了指标：YouTube 那个 bug 是「成功但字段空」，排查要看 `raw_metric_json.followersText`，别只看错误码。
 - 频道头的数字可能被并进同一个 text（`"3.7万312"`），`parseLocalizedNumber` 会把视频数当后缀一起吞、算出看着像对的 37000。宁可返回空，也不要让裸文本进解析。
 - 预览原先只渲染前 50 行，异常计数也只统计这 50 行，所以「跳过 2 行」在界面上完全看不到是哪两行；统计口径必须用全量 `normalizedRows`。

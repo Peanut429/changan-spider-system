@@ -290,7 +290,7 @@ function ScheduleMonitorPage() {
         title={schedule ? schedule.name : '周期计划监控记录'}
         description={
           schedule
-            ? `${schedule.accountType || '—'} · ${cadenceText} · ${windowText}`
+            ? `${schedule.scopeSummary || schedule.accountType || '—'} · ${cadenceText} · ${windowText}`
             : '按抓取轮次聚合查看多平台执行状态与合并导出数据。'
         }
       >
@@ -365,12 +365,79 @@ function ScheduleMonitorPage() {
           {/* 顶部概览信息 */}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="cx-surface flex flex-col gap-1 p-3.5">
-              <span className="text-[11px] text-muted-foreground">监控范围</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground">监控范围</span>
+                {(schedule.selectedAccounts?.length || schedule.excludedAccounts?.length) ? (
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        className="text-[11px] text-primary hover:underline"
+                      >
+                        查看指定账号
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" className="cx-portal w-80 p-3">
+                      <div className="grid gap-2">
+                        {schedule.selectedAccounts.length > 0 ? (
+                          <div className="grid gap-1">
+                            <div className="text-[11.5px] font-medium text-foreground">
+                              {schedule.accountMode === 'accounts'
+                                ? `已指定账号（${schedule.selectedAccounts.length}）`
+                                : `额外追加账号（${schedule.selectedAccounts.length}）`}
+                            </div>
+                            <div className="max-h-44 divide-y divide-border/60 overflow-y-auto rounded border border-border/70">
+                              {schedule.selectedAccounts.map((acc) => (
+                                <div key={acc.id} className="flex items-center gap-2 px-2 py-1 text-[11.5px]">
+                                  <PlatformMark code={acc.platformCode} name={acc.platformName} size="sm" />
+                                  <span className={cn('min-w-0 flex-1 truncate', !acc.active && 'text-muted-foreground line-through')}>
+                                    {acc.handle}
+                                  </span>
+                                  {!acc.active ? (
+                                    <span className="shrink-0 text-[10px] text-amber-600">已停用</span>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+                        {schedule.excludedAccounts.length > 0 ? (
+                          <div className="grid gap-1">
+                            <div className="text-[11.5px] font-medium text-amber-700 dark:text-amber-400">
+                              已排除账号（{schedule.excludedAccounts.length}）
+                            </div>
+                            <div className="max-h-36 divide-y divide-border/60 overflow-y-auto rounded border border-border/70">
+                              {schedule.excludedAccounts.map((acc) => (
+                                <div key={acc.id} className="flex items-center gap-2 px-2 py-1 text-[11.5px]">
+                                  <PlatformMark code={acc.platformCode} name={acc.platformName} size="sm" />
+                                  <span className="min-w-0 flex-1 truncate">{acc.handle}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                ) : null}
+              </div>
               <span className="text-[15px] font-semibold tabular-nums text-foreground">
                 {schedule.activePlatformCount} 平台 · {schedule.activeAccountCount} 账号
               </span>
-              <span className="text-[11.5px] text-muted-foreground">
-                分组「{schedule.accountType || '—'}」· 优先级 {schedule.priority}
+              <span className="truncate text-[11.5px] text-muted-foreground" title={schedule.scopeSummary}>
+                {schedule.accountMode === 'accounts'
+                  ? `指定账号（共选 ${schedule.accountIds.length} 个${schedule.inactiveSelectedCount > 0 ? `，${schedule.inactiveSelectedCount} 已停用` : ''}）· 优先级 ${schedule.priority}`
+                  : `分组「${(schedule.accountTypes?.length ? schedule.accountTypes.join('、') : schedule.accountType) || '—'}」${
+                      schedule.accountIds.length || schedule.excludedAccountIds.length
+                        ? ` (${[
+                            schedule.accountIds.length ? `+${schedule.accountIds.length}` : '',
+                            schedule.excludedAccountIds.length ? `-${schedule.excludedAccountIds.length}` : '',
+                          ].filter(Boolean).join(' / ')})`
+                        : ''
+                    } · 优先级 ${schedule.priority}`}
+                {schedule.targetWorkerId
+                  ? ` · 节点「${schedule.targetWorker?.name || schedule.targetWorkerId}」${schedule.targetWorker?.alive ? '（在线）' : '（离线）'}`
+                  : ''}
               </span>
             </div>
 

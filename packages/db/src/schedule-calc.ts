@@ -3,6 +3,7 @@ export const SCHEDULE_DEFAULT_TIME_ZONE = "Asia/Shanghai";
 export type ScheduleCadenceType = "hourly" | "daily" | "weekly" | "monthly";
 export type ScheduleWindowMode = "fixed_start" | "rolling_days" | "previous_month";
 export type SchedulePlatformMode = "all_active" | "selected";
+export type ScheduleAccountMode = "category" | "accounts";
 
 export type ScheduleCadenceConfig = {
   /** HH:mm in schedule timezone (00:00 ~ 23:59). Used when cadenceType is daily/weekly/monthly. */
@@ -664,6 +665,32 @@ export function formatWindowSummary(
     return `最近 ${windowConfig.days ?? "—"} 天（至${formatEndOffsetLabel(endOffsetDays)}）`;
   }
   return "上一自然月";
+}
+
+export function formatScheduleScopeLabel(input: {
+  accountMode: ScheduleAccountMode;
+  accountTypes?: string[];
+  accountCount?: number;
+  extraAccountCount?: number;
+  excludedAccountCount?: number;
+}): string {
+  if (input.accountMode === "accounts") {
+    const count = Math.max(0, Number(input.accountCount || 0));
+    return count > 0 ? `指定 ${count} 个账号` : "指定账号";
+  }
+  const names = [...new Set((input.accountTypes || []).map((v) => String(v || "").trim()).filter(Boolean))];
+  const base =
+    names.length === 0 ? "周期任务" :
+    names.length === 1 ? names[0] :
+    names.length === 2 ? `${names[0]}、${names[1]}` :
+    `${names[0]}、${names[1]} 等${names.length}类`;
+  const extra = Math.max(0, Number(input.extraAccountCount || 0));
+  const excluded = Math.max(0, Number(input.excludedAccountCount || 0));
+  if (!extra && !excluded) return base;
+  const parts: string[] = [];
+  if (extra > 0) parts.push(`+${extra}`);
+  if (excluded > 0) parts.push(`-${excluded}`);
+  return `${base} (${parts.join(" / ")})`;
 }
 
 export function buildDefaultScheduleName(

@@ -21,8 +21,11 @@ import type {
   ScheduleExportResponse,
   ScheduleInput,
   ScheduleListResponse,
+  ScheduleScopePreviewInput,
+  ScheduleScopePreviewResponse,
   TaskSchedule,
   TriggerScheduleResponse,
+  WorkerListResponse,
 } from './types'
 
 // 部署在子路径时（BASE_PATH=/changan-data），接口也要带前缀
@@ -275,12 +278,29 @@ export function retryCommentJob(id: string) {
   })
 }
 
+export function getWorkers() {
+  return request<WorkerListResponse>('/api/workers')
+}
+
+export function deleteWorker(id: string) {
+  return request<{ ok: boolean; id: string }>(`/api/workers/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+}
+
 export function getSchedules() {
   return request<ScheduleListResponse>('/api/schedules')
 }
 
 export function createSchedule(input: ScheduleInput) {
   return request<{ schedule: TaskSchedule }>('/api/schedules', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export function previewScheduleScope(input: ScheduleScopePreviewInput) {
+  return request<ScheduleScopePreviewResponse>('/api/schedules/preview-scope', {
     method: 'POST',
     body: JSON.stringify(input),
   })

@@ -14,11 +14,13 @@ import {
   getSchedule,
   listScheduleBatches,
   listSchedules,
+  previewScheduleScope,
   setScheduleEnabled,
   triggerSchedule,
   updateSchedule,
 } from "./schedules.server.ts";
 import { ensureScheduleTicker, runScheduleTick } from "./schedule-ticker.server.ts";
+import { deleteWorkerNode, listWorkerNodes, recordWorkerHeartbeat } from "./workers.server.ts";
 import { prefixedId, endOfDayInTimeZone, scrapeWindowStartTsMs, dayKeyInTimeZone } from "@changan/shared";
 
 const TIME_ZONE = process.env.SCRAPE_TIMEZONE || "Asia/Shanghai";
@@ -117,13 +119,14 @@ function taskRow(row: any): Json {
     platformId: row.platform_id,
     platformCode: row.platform_code,
     platformName: row.platform_name,
-    accountType: row.account_type,
+    accountType: row.account_type || text(row.params?.scopeLabel) || null,
     params: row.params || {},
     parentTaskId: row.params?.parentTaskId || null,
     taskKind: row.params?.taskKind || null,
     scheduleId: row.params?.scheduleId || null,
     scheduleName: row.params?.scheduleName || null,
     scheduleTrigger: row.params?.scheduleTrigger || null,
+    targetWorkerId: text(row.params?.targetWorkerId) || null,
     priority: Number(row.priority),
     status: row.task_status,
     scheduledAt: iso(row.scheduled_at_ms),
@@ -303,6 +306,10 @@ const taskSelect = `
                 or (t.category_id is null and (t.account_type is null or a.account_type = t.account_type))
               )
               and (coalesce(t.params->>'account', '') = '' or a.handle = t.params->>'account')
+              and (
+                coalesce(jsonb_typeof(t.params->'accountIds'), '') <> 'array'
+                or a.id in (select jsonb_array_elements_text(t.params->'accountIds'))
+              )
          ) as planned_accounts
     from scrape_tasks t
     join platforms p on p.id = t.platform_id
@@ -426,6 +433,9 @@ async function updateTask(pool: any, id: string, body: Json): Promise<UpdateTask
   if (!existingResult.rows.length) return { kind: "not_found" };
   const existing = existingResult.rows[0];
   if (existing.params?.parentTaskId) return { kind: "conflict", message: "补跑任务不能编辑" };
+  if (Array.isArray(existing.params?.accountIds) && existing.params.accountIds.length > 0 && !existing.category_id) {
+    return { kind: "conflict", message: "指定账号生成的任务不支持在此修改，请到「周期计划」调整或取消后重新触发" };
+  }
   if (existing.status !== "pending" && existing.status !== "paused") {
     return { kind: "conflict", message: "只有未执行的任务可以编辑" };
   }
@@ -516,7 +526,7 @@ async function listTasks(pool: any, date: string): Promise<Json> {
             case when jsonb_typeof(t.params->'accountIds') = 'array'
                  then jsonb_array_length(t.params->'accountIds') else 0 end as account_count,
             t.platform_id, p.code as platform_code, p.name as platform_name,
-            coalesce(c.name, t.account_type, parent.account_type) as account_type,
+            coalesce(c.name, t.account_type, parent.account_type, t.params->>'scopeLabel', parent.params->>'scopeLabel') as account_type,
             t.status, t.priority, t.scheduled_at_ms, t.created_ts_ms, t.run_id,
             parent.scheduled_at_ms as parent_scheduled_at_ms,
             r.status as run_status, r.started_ts_ms, r.finished_ts_ms,
@@ -1006,7 +1016,15 @@ async function listAccounts(pool: any, url: URL): Promise<Json> {
   const active = url.searchParams.get("active");
   const q = text(url.searchParams.get("q"));
   const page = Math.max(1, Number.parseInt(url.searchParams.get("page") || "1", 10) || 1);
-  const pageSize = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get("pageSize") || "20", 10) || 20));
+  const pageSize = Math.min(500, Math.max(1, Number.parseInt(url.searchParams.get("pageSize") || "20", 10) || 20));
+  const idsParam = text(url.searchParams.get("ids"));
+  if (idsParam) {
+    const ids = [...new Set(idsParam.split(",").map((v) => v.trim()).filter(Boolean))].slice(0, 500);
+    if (ids.length) {
+      values.push(ids);
+      conditions.push(`a.id = any($${values.length}::text[])`);
+    }
+  }
   if (platformId) { values.push(platformId); conditions.push(`a.platform_id = $${values.length}`); }
   if (accountType) {
     values.push(accountType);
@@ -1868,6 +1886,33 @@ async function mergeAccountInto(
         JSON.stringify(mapped),
       ]);
     }
+    // Repoint task_schedules account_ids / excluded_account_ids if migrated
+    try {
+      await client.query("savepoint sp_schedule_merge");
+      const schedRows = await client.query(
+        `select id, account_ids, excluded_account_ids from task_schedules
+          where exists (select 1 from jsonb_array_elements_text(coalesce(account_ids, '[]'::jsonb)) e where e = $1)
+             or exists (select 1 from jsonb_array_elements_text(coalesce(excluded_account_ids, '[]'::jsonb)) e where e = $1)`,
+        [sourceId],
+      );
+      for (const row of schedRows.rows) {
+        const origAcc: string[] = Array.isArray(row.account_ids) ? row.account_ids : [];
+        const origExc: string[] = Array.isArray(row.excluded_account_ids) ? row.excluded_account_ids : [];
+        const mappedAcc = [...new Set(origAcc.map((id) => (id === sourceId ? targetId : id)))];
+        const mappedExc = [...new Set(origExc.map((id) => (id === sourceId ? targetId : id)))];
+        await client.query(
+          `update task_schedules set account_ids = $2::jsonb, excluded_account_ids = $3::jsonb where id = $1`,
+          [row.id, JSON.stringify(mappedAcc), JSON.stringify(mappedExc)],
+        );
+      }
+      await client.query("release savepoint sp_schedule_merge");
+    } catch (err: any) {
+      if (err?.code === "42P01" || err?.code === "42703") {
+        await client.query("rollback to savepoint sp_schedule_merge");
+      } else {
+        throw err;
+      }
+    }
 
     // 6. Delete source account
     await client.query(`delete from social_accounts where id = $1`, [sourceId]);
@@ -1917,6 +1962,18 @@ export async function handleApiRequest(request: Request): Promise<Response> {
       await runScheduleTick(handle.pool);
       return json(200, await listTasks(handle.pool, date));
     }
+    if (method === "GET" && path === "/api/workers") {
+      return json(200, await listWorkerNodes(handle.pool));
+    }
+    if (method === "POST" && path === "/api/workers/heartbeat") {
+      const body = await readJson(request);
+      return json(200, { worker: await recordWorkerHeartbeat(handle.pool, body) });
+    }
+    const workerMatch = path.match(/^\/api\/workers\/([^/]+)$/);
+    if (method === "DELETE" && workerMatch) {
+      const deleted = await deleteWorkerNode(handle.pool, decodeURIComponent(workerMatch[1]));
+      return deleted ? json(200, { ok: true, id: decodeURIComponent(workerMatch[1]) }) : fail(404, "节点不存在");
+    }
     if (method === "GET" && path === "/api/schedules") {
       await runScheduleTick(handle.pool);
       return json(200, await listSchedules(handle.pool));
@@ -1924,6 +1981,10 @@ export async function handleApiRequest(request: Request): Promise<Response> {
     if (method === "POST" && path === "/api/schedules") {
       const body = await readJson(request);
       return json(201, { schedule: await createSchedule(handle.pool, body) });
+    }
+    if (method === "POST" && path === "/api/schedules/preview-scope") {
+      const body = await readJson(request);
+      return json(200, await previewScheduleScope(handle.pool, body));
     }
     const scheduleEnabledMatch = path.match(/^\/api\/schedules\/([^/]+)\/enabled$/);
     if (method === "PATCH" && scheduleEnabledMatch) {

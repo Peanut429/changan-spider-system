@@ -187,7 +187,12 @@ create table if not exists task_schedules (
   id text primary key,
   name text not null,
   enabled boolean not null default true,
-  category_id text not null references account_categories(id),
+  category_id text references account_categories(id),
+  account_mode text not null default 'category',
+  category_ids jsonb not null default '[]'::jsonb,
+  account_ids jsonb not null default '[]'::jsonb,
+  excluded_account_ids jsonb not null default '[]'::jsonb,
+  target_worker_id text,
   platform_mode text not null default 'all_active',
   platform_ids jsonb not null default '[]'::jsonb,
   task_limit int not null default 0,
@@ -204,6 +209,9 @@ create table if not exists task_schedules (
   last_error text,
   created_ts_ms bigint not null,
   updated_ts_ms bigint not null,
+  constraint ck_task_schedules_account_mode check (
+    account_mode in ('category', 'accounts')
+  ),
   constraint ck_task_schedules_platform_mode check (
     platform_mode in ('all_active', 'selected')
   ),
@@ -229,6 +237,28 @@ alter table task_schedules
   add constraint ck_task_schedules_cadence_type check (
     cadence_type in ('hourly', 'daily', 'weekly', 'monthly')
   );
+alter table task_schedules
+  alter column category_id drop not null;
+alter table task_schedules
+  add column if not exists account_mode text not null default 'category';
+alter table task_schedules
+  add column if not exists category_ids jsonb not null default '[]'::jsonb;
+alter table task_schedules
+  add column if not exists account_ids jsonb not null default '[]'::jsonb;
+alter table task_schedules
+  add column if not exists excluded_account_ids jsonb not null default '[]'::jsonb;
+alter table task_schedules
+  add column if not exists target_worker_id text;
+update task_schedules
+   set category_ids = jsonb_build_array(category_id)
+ where category_id is not null
+   and (category_ids is null or category_ids = '[]'::jsonb);
+alter table task_schedules
+  drop constraint if exists ck_task_schedules_account_mode;
+alter table task_schedules
+  add constraint ck_task_schedules_account_mode check (
+    account_mode in ('category', 'accounts')
+  );
 
 alter table scrape_tasks
   add column if not exists schedule_id text references task_schedules(id) on delete set null;
@@ -245,7 +275,12 @@ comment on table task_schedules is '周期抓取任务计划（到点动态生�
 comment on column task_schedules.id is '计划id';
 comment on column task_schedules.name is '计划名称';
 comment on column task_schedules.enabled is '是否启用；停用后不再生成新任务';
-comment on column task_schedules.category_id is '目标账号类型id（account_categories.id）';
+comment on column task_schedules.category_id is '单账号类型模式下的主账号类型id（account_categories.id）；多类型或指定账号模式可为空';
+comment on column task_schedules.account_mode is '账号选择模式：category（按账号类型，可多选并支持追加/排除）/ accounts（指定具体账号）';
+comment on column task_schedules.category_ids is 'account_mode=category 时选中的账号类型id数组（account_categories.id）';
+comment on column task_schedules.account_ids is '指定账号id数组（social_accounts.id）：accounts 模式下为全部目标账号，category 模式下为额外追加账号';
+comment on column task_schedules.excluded_account_ids is 'account_mode=category 时从类型结果中排除的账号id数组（social_accounts.id）';
+comment on column task_schedules.target_worker_id is '指定执行该周期计划任务的 worker 节点id（worker_nodes.id）；为空表示由任意可用节点领取';
 comment on column task_schedules.platform_mode is '平台策略：all_active（自动取该类型有启用账号的全部平台）/ selected（指定平台）';
 comment on column task_schedules.platform_ids is 'platform_mode=selected 时的平台id数组（platforms.id）';
 comment on column task_schedules.task_limit is '每个生成任务的内容上限，0 表示不限制';
@@ -276,6 +311,41 @@ create unique index if not exists uq_social_accounts_platform_canonical_url
   where canonical_url is not null;
 comment on column social_accounts.canonical_url is '规范化后的主页唯一标识（仅 Facebook profile.php 保留 id 参数，其余为纯路径，除 YouTube /channel/UC... 外统一小写）';
 comment on index uq_social_accounts_platform_canonical_url is '同一平台下同一规范化主页链接只对应唯一账号';
+
+-- 7. Worker 节点注册与心跳表（2026-12）---------------------------
+create table if not exists worker_nodes (
+  id text primary key,
+  name text not null,
+  hostname text not null,
+  platform text not null default '',
+  pid int,
+  queue text not null default 'all',
+  status text not null default 'online',
+  current_task_id text,
+  metadata_json jsonb not null default '{}'::jsonb,
+  started_ts_ms bigint not null,
+  last_heartbeat_ts_ms bigint not null,
+  updated_ts_ms bigint not null,
+  constraint ck_worker_nodes_status check (
+    status in ('online', 'busy', 'offline')
+  )
+);
+create index if not exists idx_worker_nodes_heartbeat
+  on worker_nodes (last_heartbeat_ts_ms desc);
+comment on table worker_nodes is '爬虫 Worker 节点在线状态与心跳表';
+comment on column worker_nodes.id is '节点稳定标识（来自 WORKER_NAME 或本机主机名，重启不变）';
+comment on column worker_nodes.name is '节点展示名称（来自 WORKER_LABEL 或节点标识）';
+comment on column worker_nodes.hostname is '机器主机名';
+comment on column worker_nodes.platform is '操作系统与架构（如 darwin/arm64、win32/x64）';
+comment on column worker_nodes.pid is '当前运行中的进程 PID';
+comment on column worker_nodes.queue is '节点默认队列策略：all / hourly / standard / assigned';
+comment on column worker_nodes.status is '节点状态：online（空闲在线）/ busy（执行任务中）/ offline（已正常下线）';
+comment on column worker_nodes.current_task_id is '当前正在执行的 scrape_tasks.id（空闲时为空）';
+comment on column worker_nodes.metadata_json is '节点扩展信息 JSON（如 nodeVersion、pollMs 等）';
+comment on column worker_nodes.started_ts_ms is '本次进程启动时间戳（毫秒）';
+comment on column worker_nodes.last_heartbeat_ts_ms is '最近一次心跳时间戳（毫秒），Web 端据此判断节点是否存活';
+comment on column worker_nodes.updated_ts_ms is '记录最后更新时间戳（毫秒）';
+comment on index idx_worker_nodes_heartbeat is '按最近心跳倒序查询在线节点';
 
 commit;
 

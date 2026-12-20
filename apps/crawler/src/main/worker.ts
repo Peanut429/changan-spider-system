@@ -1,3 +1,4 @@
+import { arch, hostname, platform as osPlatform } from "node:os";
 import { loadEnvFile, requiredEnv } from "../config/env.ts";
 import { numberArg, parseArgs } from "../config/args.ts";
 import { getPlatformDefinition } from "../config/platforms.ts";
@@ -8,7 +9,8 @@ import { consoleLogger } from "../core/logger.ts";
 import { dayKeyInTimeZone, endOfDayInTimeZone, scrapeWindowStartTsMs } from "../core/db-time.ts";
 import { runPlatform } from "../platforms/runner.ts";
 import type { BrowserOptions } from "../platforms/types.ts";
-import { claimNextTask } from "../db/repositories/tasks.ts";
+import { claimNextTask, describeWorkerQueue, parseWorkerQueue } from "../db/repositories/tasks.ts";
+import { markWorkerOffline, normalizeWorkerNodeId, upsertWorkerHeartbeat } from "../db/repositories/workers.ts";
 import {
   createScrapeRun,
   ensurePlatform,
@@ -59,18 +61,18 @@ async function runTask(handle: ReturnType<typeof openDatabase>, task: Awaited<Re
   const accountType = String(task.accountType || "").trim();
   const categoryId = String(task.categoryId || "").trim() || undefined;
   const categoryName = String(task.categoryName || "").trim();
-  if (!accountType && !categoryId) {
-    await markTask(handle, task.id, "failed", null, "任务缺少账号类型");
-    return;
-  }
-  const typeLabel = categoryName || accountType;
   const params = task.params || {};
-  let window = taskWindow(params);
-  const limit = Number(params.limit || 0);
-  const account = String(params.account || "").trim() || undefined;
   const accountIds = Array.isArray(params.accountIds)
     ? params.accountIds.map((value: unknown) => String(value)).filter(Boolean)
     : undefined;
+  if (!accountType && !categoryId && !accountIds?.length) {
+    await markTask(handle, task.id, "failed", null, "任务缺少账号类型或指定账号");
+    return;
+  }
+  const typeLabel = categoryName || accountType || String(params.scopeLabel || params.scheduleName || "指定账号").trim();
+  let window = taskWindow(params);
+  const limit = Number(params.limit || 0);
+  const account = String(params.account || "").trim() || undefined;
   const definition = getPlatformDefinition(task.platformCode);
   const scraper = await definition.load();
   const accounts = await loadPlatformAccounts({
@@ -83,7 +85,10 @@ async function runTask(handle: ReturnType<typeof openDatabase>, task: Awaited<Re
     limit: 0,
   });
   if (!accounts.length) {
-    await markTask(handle, task.id, "failed", null, `账号类型 ${typeLabel} 下没有可用账号`);
+    const emptyReason = accountIds?.length && !categoryId && !accountType
+      ? `任务「${typeLabel}」指定的账号均未启用或不存在`
+      : `账号类型 ${typeLabel} 下没有可用账号`;
+    await markTask(handle, task.id, "failed", null, emptyReason);
     return;
   }
 
@@ -190,8 +195,53 @@ async function main(): Promise<void> {
   const handle = openDatabase(requiredEnv("DATABASE_URL"), Number(process.env.DB_POOL_MAX || 10));
   const once = args.flags.has("once");
   const pollMs = Math.max(1000, numberArg(args, "poll-ms", 5000));
-  const workerId = `worker-${process.pid}`;
+  const heartbeatMs = Math.max(5000, Number(process.env.WORKER_HEARTBEAT_MS || 15_000));
+  const queue = parseWorkerQueue(args.values.get("queue") ?? process.env.WORKER_QUEUE);
+  const host = hostname();
+  const nodeId = normalizeWorkerNodeId(args.values.get("name") ?? process.env.WORKER_NAME ?? host);
+  const nodeLabel = String(args.values.get("label") ?? process.env.WORKER_LABEL ?? nodeId).trim() || nodeId;
+  const workerId = `${nodeId}#${process.pid}`;
+  const startedTsMs = Date.now();
+  const platformTag = `${osPlatform()}/${arch()}`;
+  console.log(`[worker] 启动成功：node=${nodeId}（${nodeLabel}），id=${workerId}，queue=${queue}（${describeWorkerQueue(queue)}），pollMs=${pollMs}`);
   let stopped = false;
+  let currentTaskId: string | null = null;
+  let workerTableWarned = false;
+
+  const sendHeartbeat = async () => {
+    try {
+      const res = await upsertWorkerHeartbeat(handle.pool, {
+        id: nodeId,
+        name: nodeLabel,
+        hostname: host,
+        platform: platformTag,
+        pid: process.pid,
+        queue,
+        status: currentTaskId ? "busy" : "online",
+        currentTaskId,
+        startedTsMs,
+        metadata: {
+          nodeVersion: process.version,
+          pollMs,
+        },
+      });
+      if (res.tableMissing && !workerTableWarned) {
+        workerTableWarned = true;
+        console.warn("[worker] 未找到 worker_nodes 表，跳过节点心跳上报（如需在 Web 端选择节点请执行 worker-nodes-upgrade.sql）");
+      }
+    } catch (error: any) {
+      console.error(`[worker] 心跳上报失败：${error?.message || String(error)}`);
+    }
+  };
+
+  await sendHeartbeat();
+  const heartbeatTimer = setInterval(() => {
+    void sendHeartbeat();
+  }, heartbeatMs);
+  if (typeof heartbeatTimer.unref === "function") {
+    heartbeatTimer.unref();
+  }
+
   const stop = () => { stopped = true; };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
@@ -218,22 +268,34 @@ async function main(): Promise<void> {
       } catch (error: any) {
         console.error(`[worker] 扫描周期计划失败：${error?.message || String(error)}`);
       }
-      const task = await claimNextTask(handle, workerId, Date.now(), 6 * 60 * 60 * 1000);
+      const task = await claimNextTask(handle, workerId, {
+        nowMs: Date.now(),
+        leaseMs: 6 * 60 * 60 * 1000,
+        queue,
+        nodeId,
+      });
       if (!task) {
         if (once) break;
         await new Promise((resolve) => setTimeout(resolve, pollMs));
         continue;
       }
+      currentTaskId = task.id;
+      await sendHeartbeat();
       try {
         await runTask(handle, task);
       } catch (error: any) {
         const message = error?.message || String(error);
         console.error(`[worker] 任务 ${task.id} 处理异常：${message}`);
         await markTask(handle, task.id, "failed", task.runId, message).catch(() => {});
+      } finally {
+        currentTaskId = null;
+        await sendHeartbeat();
       }
       if (once) break;
     }
   } finally {
+    clearInterval(heartbeatTimer);
+    await markWorkerOffline(handle.pool, nodeId).catch(() => {});
     await handle.close();
   }
 }

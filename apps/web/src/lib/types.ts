@@ -80,6 +80,7 @@ export type Task = {
   scheduleId?: string | null
   scheduleName?: string | null
   scheduleTrigger?: 'auto' | 'manual' | string | null
+  targetWorkerId?: string | null
   priority: number
   status: 'pending' | 'paused' | 'running' | 'success' | 'failed' | 'cancelled' | string
   scheduledAt: string | null
@@ -505,6 +506,47 @@ export type CreateCommentJobInput = {
 export type ScheduleCadenceType = 'hourly' | 'daily' | 'weekly' | 'monthly'
 export type ScheduleWindowMode = 'fixed_start' | 'rolling_days' | 'previous_month'
 export type SchedulePlatformMode = 'all_active' | 'selected'
+export type ScheduleAccountMode = 'category' | 'accounts'
+
+export type ScheduleAccountRef = {
+  id: string
+  platformId: string
+  platformCode: string
+  platformName: string
+  handle: string
+  displayName: string | null
+  active: boolean
+  accountTypes: string[]
+}
+
+export type SchedulePlatformBreakdown = {
+  id: string
+  code: string
+  name: string
+  accountCount: number
+}
+
+export type WorkerNode = {
+  id: string
+  name: string
+  hostname: string
+  platform: string
+  pid: number | null
+  queue: string
+  status: 'online' | 'busy' | 'offline'
+  alive: boolean
+  currentTaskId: string | null
+  startedAt: string | null
+  lastHeartbeatAt: string | null
+  lastHeartbeatAgeMs: number | null
+}
+
+export type WorkerListResponse = {
+  workers: WorkerNode[]
+  aliveCount: number
+  ttlMs: number
+  migrationRequired?: boolean
+}
 
 export type ScheduleCadenceConfig = {
   time?: string
@@ -524,10 +566,21 @@ export type TaskSchedule = {
   id: string
   name: string
   enabled: boolean
-  categoryId: string
+  accountMode: ScheduleAccountMode
+  categoryId: string | null
+  categoryIds: string[]
   accountType: string
+  accountTypes: string[]
+  accountIds: string[]
+  excludedAccountIds: string[]
+  selectedAccounts: ScheduleAccountRef[]
+  excludedAccounts: ScheduleAccountRef[]
+  scopeSummary: string
   platformMode: SchedulePlatformMode
   platformIds: string[]
+  platformBreakdown: SchedulePlatformBreakdown[]
+  targetWorkerId: string | null
+  targetWorker: WorkerNode | null
   taskLimit: number
   priority: number
   timezone: string
@@ -547,6 +600,7 @@ export type TaskSchedule = {
   lastError: string | null
   activePlatformCount: number
   activeAccountCount: number
+  inactiveSelectedCount: number
   createdAt: string | null
   updatedAt: string | null
 }
@@ -559,15 +613,37 @@ export type ScheduleListResponse = {
 export type ScheduleInput = {
   name?: string
   enabled?: boolean
-  accountType: string
+  accountMode: ScheduleAccountMode
+  accountType?: string
+  accountTypes?: string[]
   platformMode: SchedulePlatformMode
   platformIds: string[]
+  accountIds?: string[]
+  excludedAccountIds?: string[]
+  targetWorkerId?: string | null
   taskLimit: number
   priority: number
   cadenceType: ScheduleCadenceType
   cadenceConfig: ScheduleCadenceConfig
   windowMode: ScheduleWindowMode
   windowConfig: ScheduleWindowConfig
+}
+
+export type ScheduleScopePreviewInput = {
+  accountMode: ScheduleAccountMode
+  accountTypes?: string[]
+  platformMode?: SchedulePlatformMode
+  platformIds?: string[]
+  accountIds?: string[]
+  excludedAccountIds?: string[]
+}
+
+export type ScheduleScopePreviewResponse = {
+  activePlatformCount: number
+  activeAccountCount: number
+  inactiveSelectedCount: number
+  platforms: SchedulePlatformBreakdown[]
+  categoryPlatformCounts: Record<string, number>
 }
 
 export type TriggerScheduleResponse = {

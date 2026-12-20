@@ -8,6 +8,7 @@
 -- ============================================================
 
 drop table if exists comment_jobs cascade;
+drop table if exists worker_nodes cascade;
 drop table if exists scrape_tasks cascade;
 drop table if exists task_schedules cascade;
 drop table if exists account_category_members cascade;
@@ -340,7 +341,12 @@ create table task_schedules (
   id text primary key,
   name text not null,
   enabled boolean not null default true,
-  category_id text not null references account_categories(id),
+  category_id text references account_categories(id),
+  account_mode text not null default 'category',
+  category_ids jsonb not null default '[]'::jsonb,
+  account_ids jsonb not null default '[]'::jsonb,
+  excluded_account_ids jsonb not null default '[]'::jsonb,
+  target_worker_id text,
   platform_mode text not null default 'all_active',
   platform_ids jsonb not null default '[]'::jsonb,
   task_limit int not null default 0,
@@ -357,11 +363,14 @@ create table task_schedules (
   last_error text,
   created_ts_ms bigint not null,
   updated_ts_ms bigint not null,
+  constraint ck_task_schedules_account_mode check (
+    account_mode in ('category', 'accounts')
+  ),
   constraint ck_task_schedules_platform_mode check (
     platform_mode in ('all_active', 'selected')
   ),
   constraint ck_task_schedules_cadence_type check (
-    cadence_type in ('daily', 'weekly', 'monthly')
+    cadence_type in ('hourly', 'daily', 'weekly', 'monthly')
   ),
   constraint ck_task_schedules_window_mode check (
     window_mode in ('fixed_start', 'rolling_days', 'previous_month')
@@ -405,3 +414,23 @@ create index idx_scrape_tasks_schedule on scrape_tasks (schedule_id, created_ts_
 create unique index uq_scrape_tasks_schedule_day_platform
   on scrape_tasks (schedule_id, schedule_run_date, platform_id)
   where schedule_id is not null and schedule_run_date is not null;
+
+-- 15. Worker 节点在线状态与心跳
+create table worker_nodes (
+  id text primary key,
+  name text not null,
+  hostname text not null,
+  platform text not null default '',
+  pid int,
+  queue text not null default 'all',
+  status text not null default 'online',
+  current_task_id text,
+  metadata_json jsonb not null default '{}'::jsonb,
+  started_ts_ms bigint not null,
+  last_heartbeat_ts_ms bigint not null,
+  updated_ts_ms bigint not null,
+  constraint ck_worker_nodes_status check (
+    status in ('online', 'busy', 'offline')
+  )
+);
+create index idx_worker_nodes_heartbeat on worker_nodes (last_heartbeat_ts_ms desc);

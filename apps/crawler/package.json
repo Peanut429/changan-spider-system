@@ -19,6 +19,8 @@
     "db:test:seed": "node --experimental-strip-types scripts/seed-test-db.ts",
     "auth:x-login": "node --experimental-strip-types scripts/x-login.ts",
     "worker": "node --experimental-strip-types src/main/worker.ts",
+    "worker:hourly": "node --experimental-strip-types src/main/worker.ts --queue hourly",
+    "worker:standard": "node --experimental-strip-types src/main/worker.ts --queue standard",
     "comment:run": "node --experimental-strip-types src/main/comment-run.ts",
     "comment:help": "node --experimental-strip-types src/main/comment-run.ts --help"
   },

@@ -10,6 +10,8 @@
   "scripts": {
     "dev:web": "pnpm --filter @changan/web dev",
     "worker": "pnpm --filter @changan/crawler worker",
+    "worker:hourly": "pnpm --filter @changan/crawler worker:hourly",
+    "worker:standard": "pnpm --filter @changan/crawler worker:standard",
     "comment:run": "pnpm --filter @changan/crawler comment:run",
     "comment:help": "pnpm --filter @changan/crawler comment:help",
     "typecheck": "pnpm -r typecheck",

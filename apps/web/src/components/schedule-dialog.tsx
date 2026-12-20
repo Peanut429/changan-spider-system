@@ -1,21 +1,41 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, CalendarClock, Check, LoaderCircle, Pencil, Plus, Sparkles } from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
+import {
+  AlertTriangle,
+  CalendarClock,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Layers,
+  LoaderCircle,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Server,
+  SlidersHorizontal,
+  Sparkles,
+  UserCheck,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import {
   buildDefaultScheduleName,
+  formatScheduleScopeLabel,
   isoWeekdayOfDateKey,
   previewScheduleOccurrences,
   resolveEndOffsetDays,
+  type ScheduleAccountMode,
   type ScheduleCadenceType,
   type SchedulePlatformMode,
   type ScheduleWindowMode,
 } from '@changan/db/schedule-calc'
 
-import { createSchedule, updateSchedule } from '@/lib/api'
+import { createSchedule, getWorkers, previewScheduleScope, updateSchedule } from '@/lib/api'
 import { formatClock } from '@/lib/format'
-import type { Platform, ScheduleInput, TaskSchedule } from '@/lib/types'
+import type { Platform, ScheduleAccountRef, ScheduleInput, TaskSchedule, WorkerNode } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { PlatformMark } from '@/components/platform-mark'
+import { ScheduleAccountPicker } from '@/components/schedule-account-picker'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -27,7 +47,6 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 
 const WEEKDAYS = [
   { value: 1, label: '周一' },
@@ -55,6 +74,32 @@ const WEEKDAY_NAME: Record<number, string> = {
   5: '周五',
   6: '周六',
   7: '周日',
+}
+
+function formatPlatformOs(raw: string): string {
+  if (!raw) return ''
+  if (raw.startsWith('darwin')) return 'macOS'
+  if (raw.startsWith('win32')) return 'Windows'
+  if (raw.startsWith('linux')) return 'Linux'
+  return raw
+}
+
+function formatWorkerQueueBadge(queue: string): string | null {
+  if (queue === 'assigned') return '专机（仅指派）'
+  if (queue === 'hourly') return '高频优先'
+  if (queue === 'standard') return '低频优先'
+  return null
+}
+
+function formatHeartbeatAge(ageMs: number | null): string {
+  if (ageMs == null || !Number.isFinite(ageMs)) return ''
+  const sec = Math.max(0, Math.round(ageMs / 1000))
+  if (sec < 5) return '刚刚心跳'
+  if (sec < 60) return `${sec} 秒前心跳`
+  const min = Math.floor(sec / 60)
+  if (min < 60) return `${min} 分钟前心跳`
+  const hours = Math.floor(min / 60)
+  return `${hours} 小时前心跳`
 }
 
 type ScenarioPreset = {
@@ -144,9 +189,17 @@ export function ScheduleDialog({
   onSaved: (schedule: TaskSchedule) => void
 }) {
   const [name, setName] = useState('')
-  const [accountType, setAccountType] = useState('')
+  const [accountMode, setAccountMode] = useState<ScheduleAccountMode>('category')
+  const [selectedTypes, setSelectedTypes] = useState<string[]>([])
   const [platformMode, setPlatformMode] = useState<SchedulePlatformMode>('all_active')
   const [platformIds, setPlatformIds] = useState<string[]>([])
+  const [pinnedAccounts, setPinnedAccounts] = useState<Map<string, ScheduleAccountRef>>(new Map())
+  const [extraAccounts, setExtraAccounts] = useState<Map<string, ScheduleAccountRef>>(new Map())
+  const [excludedAccounts, setExcludedAccounts] = useState<Map<string, ScheduleAccountRef>>(new Map())
+  const [tweakOpen, setTweakOpen] = useState(false)
+  const [tweakTab, setTweakTab] = useState<'include' | 'exclude'>('include')
+  const [pickerTypeHint, setPickerTypeHint] = useState<string | undefined>(undefined)
+  const [targetWorkerId, setTargetWorkerId] = useState('')
   const [cadenceType, setCadenceType] = useState<ScheduleCadenceType>('daily')
   const [time, setTime] = useState('09:00')
   const [intervalHours, setIntervalHours] = useState('1')
@@ -162,11 +215,10 @@ export function ScheduleDialog({
   const [priority, setPriority] = useState('100')
   const [saving, setSaving] = useState(false)
 
-  const supportedPlatformIds = useCallback(
-    (type: string) => {
-      const counts = platformCounts[type] || {}
+  const supportedPlatformIdsForTypes = useCallback(
+    (types: string[]) => {
       return platforms
-        .filter((platform) => (counts[platform.id] || 0) > 0)
+        .filter((platform) => types.some((type) => (platformCounts[type]?.[platform.id] || 0) > 0))
         .map((platform) => platform.id)
     },
     [platformCounts, platforms],
@@ -175,13 +227,35 @@ export function ScheduleDialog({
   useEffect(() => {
     if (!open) return
 
+    setPickerTypeHint(undefined)
+
     if (schedule) {
+      const mode: ScheduleAccountMode = schedule.accountMode === 'accounts' ? 'accounts' : 'category'
+      const initTypes = mode === 'category'
+        ? (schedule.accountTypes?.length ? schedule.accountTypes : schedule.accountType ? [schedule.accountType] : [])
+        : []
+      const selectedMap = new Map<string, ScheduleAccountRef>(
+        (schedule.selectedAccounts || []).map((item) => [item.id, item]),
+      )
+      const excludedMap = new Map<string, ScheduleAccountRef>(
+        (schedule.excludedAccounts || []).map((item) => [item.id, item]),
+      )
+
       setName(schedule.name)
-      setAccountType(schedule.accountType || '')
-      setPlatformMode(schedule.platformMode)
-      setPlatformIds(schedule.platformMode === 'selected'
-        ? schedule.platformIds
-        : supportedPlatformIds(schedule.accountType || ''))
+      setAccountMode(mode)
+      setSelectedTypes(initTypes)
+      setPlatformMode(mode === 'category' ? schedule.platformMode : 'all_active')
+      setPlatformIds(
+        mode === 'category'
+          ? (schedule.platformMode === 'selected' ? schedule.platformIds : supportedPlatformIdsForTypes(initTypes))
+          : [],
+      )
+      setPinnedAccounts(mode === 'accounts' ? selectedMap : new Map())
+      setExtraAccounts(mode === 'category' ? selectedMap : new Map())
+      setExcludedAccounts(mode === 'category' ? excludedMap : new Map())
+      setTweakOpen(mode === 'category' && (selectedMap.size > 0 || excludedMap.size > 0))
+      setTweakTab(selectedMap.size > 0 ? 'include' : 'exclude')
+      setTargetWorkerId(schedule.targetWorkerId || '')
       setCadenceType(schedule.cadenceType)
       setTime(schedule.cadenceConfig.time || '09:00')
       setIntervalHours(String(schedule.cadenceConfig.intervalHours ?? 1))
@@ -213,10 +287,18 @@ export function ScheduleDialog({
     }
 
     const initialType = accountTypes.includes('总部') ? '总部' : (accountTypes[0] || '')
+    const initialTypes = initialType ? [initialType] : []
     setName('')
-    setAccountType(initialType)
+    setAccountMode(initialTypes.length ? 'category' : 'accounts')
+    setSelectedTypes(initialTypes)
     setPlatformMode('all_active')
-    setPlatformIds(supportedPlatformIds(initialType))
+    setPlatformIds(supportedPlatformIdsForTypes(initialTypes))
+    setPinnedAccounts(new Map())
+    setExtraAccounts(new Map())
+    setExcludedAccounts(new Map())
+    setTweakOpen(false)
+    setTweakTab('include')
+    setTargetWorkerId('')
     setCadenceType('daily')
     setTime('09:00')
     setIntervalHours('1')
@@ -230,19 +312,127 @@ export function ScheduleDialog({
     setEndDaysAgo('2')
     setTaskLimit('0')
     setPriority('100')
-  }, [open, schedule, accountTypes, supportedPlatformIds])
+  }, [open, schedule, accountTypes, supportedPlatformIdsForTypes])
 
-  const typeCounts = platformCounts[accountType] || {}
-  const platformCount = (id: string) => typeCounts[id] || 0
-  const activePlatformsForType = platforms.filter((p) => platformCount(p.id) > 0)
-  const totalActiveAccounts = activePlatformsForType.reduce((sum, p) => sum + platformCount(p.id), 0)
-  const selectedAccounts = platformIds.reduce((sum, id) => sum + platformCount(id), 0)
+  const extraIds = useMemo(() => [...extraAccounts.keys()], [extraAccounts])
+  const excludedIds = useMemo(() => [...excludedAccounts.keys()], [excludedAccounts])
+  const pinnedIds = useMemo(() => [...pinnedAccounts.keys()], [pinnedAccounts])
 
-  const changeAccountType = (next: string) => {
-    setAccountType(next)
-    if (platformMode === 'all_active' || !schedule) {
-      setPlatformIds(supportedPlatformIds(next))
+  const workersQuery = useQuery({
+    queryKey: ['workers'],
+    queryFn: getWorkers,
+    enabled: open,
+    refetchInterval: open ? 15_000 : false,
+  })
+  const allWorkers = workersQuery.data?.workers ?? []
+  const aliveWorkers = useMemo(() => allWorkers.filter((w) => w.alive), [allWorkers])
+  const selectedOfflineWorker: WorkerNode | null = useMemo(() => {
+    if (!targetWorkerId) return null
+    if (aliveWorkers.some((w) => w.id === targetWorkerId)) return null
+    const known = allWorkers.find((w) => w.id === targetWorkerId) || schedule?.targetWorker || null
+    if (known) return known
+    return {
+      id: targetWorkerId,
+      name: targetWorkerId,
+      hostname: '',
+      platform: '',
+      pid: null,
+      queue: 'all',
+      status: 'offline',
+      alive: false,
+      currentTaskId: null,
+      startedAt: null,
+      lastHeartbeatAt: null,
+      lastHeartbeatAgeMs: null,
     }
+  }, [targetWorkerId, aliveWorkers, allWorkers, schedule?.targetWorker])
+
+  const scopePreviewQuery = useQuery({
+    queryKey: [
+      'schedule-scope-preview',
+      accountMode,
+      selectedTypes,
+      platformMode,
+      platformIds,
+      extraIds,
+      excludedIds,
+    ],
+    queryFn: () => previewScheduleScope({
+      accountMode: 'category',
+      accountTypes: selectedTypes,
+      platformMode,
+      platformIds: platformMode === 'selected' ? platformIds : [],
+      accountIds: extraIds,
+      excludedAccountIds: excludedIds,
+    }),
+    enabled: open && accountMode === 'category' && selectedTypes.length > 0,
+    placeholderData: (prev) => prev,
+  })
+
+  const fallbackTypeCounts = useMemo(() => {
+    if (selectedTypes.length === 1) return platformCounts[selectedTypes[0]] || {}
+    const merged: Record<string, number> = {}
+    for (const type of selectedTypes) {
+      for (const [pid, cnt] of Object.entries(platformCounts[type] || {})) {
+        merged[pid] = (merged[pid] || 0) + cnt
+      }
+    }
+    return merged
+  }, [selectedTypes, platformCounts])
+
+  const effectivePlatformCounts = scopePreviewQuery.data?.categoryPlatformCounts ?? fallbackTypeCounts
+  const platformCount = (id: string) => effectivePlatformCounts[id] || 0
+  const activePlatformsForCategory = platforms.filter((p) => platformCount(p.id) > 0)
+  const categoryAllActiveAccounts = activePlatformsForCategory.reduce((sum, p) => sum + platformCount(p.id), 0)
+  const selectedPlatformAccounts = platformIds.reduce((sum, id) => sum + platformCount(id), 0)
+
+  const resolvedCategoryAccountCount = scopePreviewQuery.data?.activeAccountCount ?? (
+    platformMode === 'selected' ? selectedPlatformAccounts : categoryAllActiveAccounts
+  )
+  const resolvedCategoryPlatformCount = scopePreviewQuery.data?.activePlatformCount ?? (
+    platformMode === 'selected'
+      ? platformIds.filter((id) => platformCount(id) > 0).length
+      : activePlatformsForCategory.length
+  )
+
+  const toggleAccountType = (type: string) => {
+    setSelectedTypes((current) => {
+      const exists = current.includes(type)
+      const next = exists ? current.filter((item) => item !== type) : [...current, type]
+      if (platformMode === 'all_active' || !schedule) {
+        setPlatformIds(supportedPlatformIdsForTypes(next))
+      }
+      return next
+    })
+  }
+
+  const handleExtraAccountsChange = (next: Map<string, ScheduleAccountRef>) => {
+    setExtraAccounts(next)
+    if (excludedAccounts.size > 0) {
+      let changed = false
+      const cleaned = new Map(excludedAccounts)
+      for (const id of next.keys()) {
+        if (cleaned.delete(id)) changed = true
+      }
+      if (changed) setExcludedAccounts(cleaned)
+    }
+  }
+
+  const handleExcludedAccountsChange = (next: Map<string, ScheduleAccountRef>) => {
+    setExcludedAccounts(next)
+    if (extraAccounts.size > 0) {
+      let changed = false
+      const cleaned = new Map(extraAccounts)
+      for (const id of next.keys()) {
+        if (cleaned.delete(id)) changed = true
+      }
+      if (changed) setExtraAccounts(cleaned)
+    }
+  }
+
+  const switchToAccountsFromType = () => {
+    setPickerTypeHint(selectedTypes[0] || undefined)
+    setAccountMode('accounts')
   }
 
   const togglePlatform = (id: string) => {
@@ -321,13 +511,21 @@ export function ScheduleDialog({
     return {}
   }, [windowMode, startDate, rollingDays, endOffsetDays])
 
+  const scopeLabel = useMemo(() => formatScheduleScopeLabel({
+    accountMode,
+    accountTypes: selectedTypes,
+    accountCount: pinnedAccounts.size,
+    extraAccountCount: accountMode === 'category' ? extraAccounts.size : 0,
+    excludedAccountCount: accountMode === 'category' ? excludedAccounts.size : 0,
+  }), [accountMode, selectedTypes, pinnedAccounts.size, extraAccounts.size, excludedAccounts.size])
+
   const suggestedName = useMemo(() => {
     try {
-      return buildDefaultScheduleName(accountType, cadenceType, cadenceConfig, windowMode, windowConfig)
+      return buildDefaultScheduleName(scopeLabel, cadenceType, cadenceConfig, windowMode, windowConfig)
     } catch {
       return ''
     }
-  }, [accountType, cadenceType, cadenceConfig, windowMode, windowConfig])
+  }, [scopeLabel, cadenceType, cadenceConfig, windowMode, windowConfig])
 
   const preview = useMemo(() => {
     if (windowMode !== 'previous_month' && endPreset === 'days_ago') {
@@ -360,9 +558,12 @@ export function ScheduleDialog({
 
   const hasClampedMonthDay = cadenceType === 'monthly' && monthDays.some((d) => d >= 29)
 
+  const hasValidScope = accountMode === 'accounts'
+    ? pinnedIds.length > 0
+    : selectedTypes.length > 0 && (platformMode === 'all_active' || platformIds.length > 0)
+
   const canSubmit = Boolean(
-    accountType
-    && (platformMode === 'all_active' || platformIds.length > 0)
+    hasValidScope
     && !preview.error
     && !saving,
   )
@@ -382,18 +583,39 @@ export function ScheduleDialog({
 
     setSaving(true)
     try {
-      const payload: ScheduleInput = {
-        name: name.trim() || undefined,
-        accountType: accountType.trim(),
-        platformMode,
-        platformIds: platformMode === 'selected' ? platformIds : [],
-        taskLimit: limitNumber,
-        priority: priorityNumber,
-        cadenceType,
-        cadenceConfig,
-        windowMode,
-        windowConfig,
-      }
+      const payload: ScheduleInput = accountMode === 'accounts'
+        ? {
+            name: name.trim() || undefined,
+            accountMode: 'accounts',
+            platformMode: 'all_active',
+            platformIds: [],
+            accountIds: pinnedIds,
+            excludedAccountIds: [],
+            targetWorkerId: targetWorkerId || null,
+            taskLimit: limitNumber,
+            priority: priorityNumber,
+            cadenceType,
+            cadenceConfig,
+            windowMode,
+            windowConfig,
+          }
+        : {
+            name: name.trim() || undefined,
+            accountMode: 'category',
+            accountType: selectedTypes[0] || '',
+            accountTypes: selectedTypes,
+            platformMode,
+            platformIds: platformMode === 'selected' ? platformIds : [],
+            accountIds: extraIds,
+            excludedAccountIds: excludedIds,
+            targetWorkerId: targetWorkerId || null,
+            taskLimit: limitNumber,
+            priority: priorityNumber,
+            cadenceType,
+            cadenceConfig,
+            windowMode,
+            windowConfig,
+          }
       const res = schedule
         ? await updateSchedule(schedule.id, payload)
         : await createSchedule(payload)
@@ -407,15 +629,18 @@ export function ScheduleDialog({
     }
   }
 
+  const typeTotalCount = (type: string) =>
+    Object.values(platformCounts[type] || {}).reduce((sum, n) => sum + n, 0)
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="cx-portal max-h-[90vh] overflow-y-auto sm:max-w-[640px]">
+      <DialogContent className="cx-portal max-h-[90vh] overflow-y-auto sm:max-w-[700px]">
         <DialogHeader>
           <DialogTitle>{schedule ? '编辑周期计划' : '新建周期计划'}</DialogTitle>
           <DialogDescription>
             {schedule
               ? '修改只影响未来未生成的任务，已生成或历史任务不受影响。'
-              : '配置触发频率与动态时间窗口；系统到点再生成当次任务，中途随时可改或停用。'}
+              : '配置目标账号范围、触发频率与动态时间窗口；系统到点再生成当次任务，中途随时可改或停用。'}
           </DialogDescription>
         </DialogHeader>
 
@@ -443,131 +668,468 @@ export function ScheduleDialog({
             </div>
           ) : null}
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="grid gap-1.5">
-              <Label>账号类型</Label>
-              <Select value={accountType} onValueChange={changeAccountType}>
-                <SelectTrigger className="w-full"><SelectValue placeholder="选择账号类型" /></SelectTrigger>
-                <SelectContent className="cx-portal">
-                  {accountTypes.map((type) => (
-                    <SelectItem key={type} value={type}>{type}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label htmlFor="schedule-name">计划名称（可选）</Label>
-              <Input
-                id="schedule-name"
-                value={name}
-                placeholder={suggestedName || '留空将按规则自动生成'}
-                onChange={(event) => setName(event.target.value)}
-              />
-            </div>
+          <div className="grid gap-1.5">
+            <Label htmlFor="schedule-name">计划名称（可选）</Label>
+            <Input
+              id="schedule-name"
+              value={name}
+              placeholder={suggestedName || '留空将按规则自动生成'}
+              onChange={(event) => setName(event.target.value)}
+            />
           </div>
 
-          <div className="grid gap-2">
-            <Label>平台范围</Label>
+          {/* 账号选择方式 */}
+          <div className="grid gap-2.5">
+            <Label>目标账号范围</Label>
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 type="button"
-                onClick={() => setPlatformMode('all_active')}
+                onClick={() => setAccountMode('category')}
                 className={cn(
-                  'rounded-md border px-3 py-2 text-left transition-colors',
-                  platformMode === 'all_active'
+                  'flex items-start gap-2.5 rounded-md border px-3 py-2 text-left transition-colors',
+                  accountMode === 'category'
                     ? 'border-primary/50 bg-primary/[0.07]'
                     : 'border-border hover:border-muted-foreground/35',
                 )}
               >
-                <div className="text-[12.5px] font-medium">自动覆盖全部有账号平台</div>
-                <div className="mt-0.5 text-[11px] text-muted-foreground">
-                  当前 {activePlatformsForType.length} 个平台 · {totalActiveAccounts} 个启用账号
+                <Layers className={cn('mt-0.5 size-4 shrink-0', accountMode === 'category' ? 'text-primary' : 'text-muted-foreground')} />
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium">按账号类型</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                    可多选类型，动态跟随新增账号；支持追加或排除个别账号
+                  </div>
                 </div>
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setPlatformMode('selected')
-                  if (!platformIds.length) setPlatformIds(supportedPlatformIds(accountType))
-                }}
+                onClick={() => setAccountMode('accounts')}
                 className={cn(
-                  'rounded-md border px-3 py-2 text-left transition-colors',
-                  platformMode === 'selected'
+                  'flex items-start gap-2.5 rounded-md border px-3 py-2 text-left transition-colors',
+                  accountMode === 'accounts'
                     ? 'border-primary/50 bg-primary/[0.07]'
                     : 'border-border hover:border-muted-foreground/35',
                 )}
               >
-                <div className="text-[12.5px] font-medium">仅指定平台</div>
-                <div className="mt-0.5 text-[11px] text-muted-foreground">
-                  手动勾选需要定时抓取的平台
+                <UserCheck className={cn('mt-0.5 size-4 shrink-0', accountMode === 'accounts' ? 'text-primary' : 'text-muted-foreground')} />
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium">指定账号</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                    跨类型自由勾选，或从某账号类型中只挑选其中几个
+                  </div>
                 </div>
               </button>
             </div>
 
-            {platformMode === 'selected' ? (
-              <div className="grid gap-1.5 rounded-md border border-border/80 bg-muted/20 p-2.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-muted-foreground">
-                    已选 {platformIds.length} 个平台 · {selectedAccounts} 个启用账号
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="text-primary hover:opacity-75"
-                      onClick={() => setPlatformIds(activePlatformsForType.map((p) => p.id))}
-                    >
-                      全选有账号平台
-                    </button>
-                    <span className="text-border">|</span>
-                    <button
-                      type="button"
-                      className="text-muted-foreground hover:text-foreground"
-                      onClick={() => setPlatformIds([])}
-                    >
-                      清空
-                    </button>
+            {accountMode === 'category' ? (
+              <div className="grid gap-3">
+                {/* 账号类型多选 */}
+                <div className="grid gap-1.5 rounded-md border border-border/80 bg-muted/20 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-muted-foreground">
+                      账号类型（可多选，已选 <strong className="font-medium text-foreground">{selectedTypes.length}</strong> 个）
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {selectedTypes.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={switchToAccountsFromType}
+                          className="text-primary hover:opacity-75"
+                        >
+                          只想选其中几个？切到指定账号 →
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                  {platforms.map((platform) => {
-                    const count = platformCount(platform.id)
-                    const checked = platformIds.includes(platform.id)
-                    return (
-                      <button
-                        key={platform.id}
-                        type="button"
-                        role="checkbox"
-                        aria-checked={checked}
-                        onClick={() => togglePlatform(platform.id)}
-                        className={cn(
-                          'flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors',
-                          checked
-                            ? 'border-primary/45 bg-primary/[0.07]'
-                            : 'border-border hover:border-muted-foreground/35',
-                          count === 0 && !checked ? 'opacity-60' : '',
-                        )}
-                      >
-                        <span
-                          aria-hidden="true"
+                  <div className="flex flex-wrap gap-1.5">
+                    {accountTypes.map((type) => {
+                      const active = selectedTypes.includes(type)
+                      const count = typeTotalCount(type)
+                      return (
+                        <button
+                          key={type}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={active}
+                          onClick={() => toggleAccountType(type)}
                           className={cn(
-                            'flex size-4 shrink-0 items-center justify-center rounded-[4px] border',
-                            checked ? 'border-primary bg-primary text-primary-foreground' : 'border-input',
+                            'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[12px] font-medium transition-colors',
+                            active
+                              ? 'border-primary/50 bg-primary/[0.09] text-primary'
+                              : 'border-border bg-background/80 text-foreground hover:border-muted-foreground/40',
                           )}
                         >
-                          {checked ? <Check className="size-3.5" /> : null}
-                        </span>
-                        <PlatformMark code={platform.code} name={platform.name} size="sm" />
-                        <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{platform.name}</span>
-                        <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{count}</span>
-                      </button>
-                    )
-                  })}
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              'flex size-3.5 shrink-0 items-center justify-center rounded-[3px] border',
+                              active ? 'border-primary bg-primary text-primary-foreground' : 'border-input',
+                            )}
+                          >
+                            {active ? <Check className="size-2.5" /> : null}
+                          </span>
+                          <span>{type}</span>
+                          <span className="text-[11px] tabular-nums opacity-70">{count}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  {selectedTypes.length === 0 ? (
+                    <p className="text-[11px] text-amber-600">请至少选择一个账号类型，或切换到「指定账号」模式。</p>
+                  ) : null}
                 </div>
+
+                {/* 平台范围 */}
+                <div className="grid gap-2">
+                  <Label className="text-[12px] text-muted-foreground">平台范围（作用于所选账号类型）</Label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPlatformMode('all_active')}
+                      className={cn(
+                        'rounded-md border px-3 py-2 text-left transition-colors',
+                        platformMode === 'all_active'
+                          ? 'border-primary/50 bg-primary/[0.07]'
+                          : 'border-border hover:border-muted-foreground/35',
+                      )}
+                    >
+                      <div className="text-[12.5px] font-medium">自动覆盖全部有账号平台</div>
+                      <div className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
+                        当前 {activePlatformsForCategory.length} 个平台 · {categoryAllActiveAccounts} 个启用账号
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlatformMode('selected')
+                        if (!platformIds.length) setPlatformIds(supportedPlatformIdsForTypes(selectedTypes))
+                      }}
+                      className={cn(
+                        'rounded-md border px-3 py-2 text-left transition-colors',
+                        platformMode === 'selected'
+                          ? 'border-primary/50 bg-primary/[0.07]'
+                          : 'border-border hover:border-muted-foreground/35',
+                      )}
+                    >
+                      <div className="text-[12.5px] font-medium">仅指定平台</div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">
+                        手动勾选需要定时抓取的平台
+                      </div>
+                    </button>
+                  </div>
+
+                  {platformMode === 'selected' ? (
+                    <div className="grid gap-1.5 rounded-md border border-border/80 bg-muted/20 p-2.5">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="tabular-nums text-muted-foreground">
+                          已选 {platformIds.length} 个平台 · {selectedPlatformAccounts} 个启用账号
+                        </span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            className="text-primary hover:opacity-75"
+                            onClick={() => setPlatformIds(activePlatformsForCategory.map((p) => p.id))}
+                          >
+                            全选有账号平台
+                          </button>
+                          <span className="text-border">|</span>
+                          <button
+                            type="button"
+                            className="text-muted-foreground hover:text-foreground"
+                            onClick={() => setPlatformIds([])}
+                          >
+                            清空
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                        {platforms.map((platform) => {
+                          const count = platformCount(platform.id)
+                          const checked = platformIds.includes(platform.id)
+                          return (
+                            <button
+                              key={platform.id}
+                              type="button"
+                              role="checkbox"
+                              aria-checked={checked}
+                              onClick={() => togglePlatform(platform.id)}
+                              className={cn(
+                                'flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors',
+                                checked
+                                  ? 'border-primary/45 bg-primary/[0.07]'
+                                  : 'border-border hover:border-muted-foreground/35',
+                                count === 0 && !checked ? 'opacity-60' : '',
+                              )}
+                            >
+                              <span
+                                aria-hidden="true"
+                                className={cn(
+                                  'flex size-4 shrink-0 items-center justify-center rounded-[4px] border',
+                                  checked ? 'border-primary bg-primary text-primary-foreground' : 'border-input',
+                                )}
+                              >
+                                {checked ? <Check className="size-3.5" /> : null}
+                              </span>
+                              <PlatformMark code={platform.code} name={platform.name} size="sm" />
+                              <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{platform.name}</span>
+                              <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">{count}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+
+                {/* 可选高级微调：额外加入 / 排除个别账号 */}
+                <div className="rounded-md border border-border/80 bg-background/50">
+                  <button
+                    type="button"
+                    onClick={() => setTweakOpen((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] transition-colors hover:bg-muted/35"
+                  >
+                    <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                      <SlidersHorizontal className="size-3.5 text-muted-foreground" />
+                      <span>高级微调（可选）：额外加入或排除个别账号</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-[11px]">
+                      {extraAccounts.size > 0 ? (
+                        <span className="rounded bg-primary/12 px-1.5 py-0.5 font-medium text-primary">
+                          +{extraAccounts.size} 追加
+                        </span>
+                      ) : null}
+                      {excludedAccounts.size > 0 ? (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-400">
+                          -{excludedAccounts.size} 排除
+                        </span>
+                      ) : null}
+                      {tweakOpen ? <ChevronDown className="size-3.5 text-muted-foreground" /> : <ChevronRight className="size-3.5 text-muted-foreground" />}
+                    </span>
+                  </button>
+
+                  {tweakOpen ? (
+                    <div className="grid gap-2 border-t border-border/70 p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex rounded-md border border-border bg-muted/30 p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setTweakTab('include')}
+                            className={cn(
+                              'rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors',
+                              tweakTab === 'include'
+                                ? 'bg-primary text-primary-foreground'
+                                : 'text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            额外加入账号 ({extraAccounts.size})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setTweakTab('exclude')}
+                            className={cn(
+                              'rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors',
+                              tweakTab === 'exclude'
+                                ? 'bg-amber-600 text-white'
+                                : 'text-muted-foreground hover:text-foreground',
+                            )}
+                          >
+                            排除个别账号 ({excludedAccounts.size})
+                          </button>
+                        </div>
+                        <span className="text-[11px] text-muted-foreground">
+                          {tweakTab === 'include'
+                            ? '可跨账号类型额外追加指定账号（不受上方平台筛选限制）'
+                            : '排除后即使该账号在所选类型中也不会被本计划抓取'}
+                        </span>
+                      </div>
+
+                      {tweakTab === 'include' ? (
+                        <ScheduleAccountPicker
+                          platforms={platforms}
+                          accountTypes={accountTypes}
+                          selected={extraAccounts}
+                          onChange={handleExtraAccountsChange}
+                          tone="include"
+                          emptyHint="选择需要额外并入本计划的指定账号"
+                          compact
+                        />
+                      ) : (
+                        <ScheduleAccountPicker
+                          platforms={platforms}
+                          accountTypes={accountTypes}
+                          selected={excludedAccounts}
+                          onChange={handleExcludedAccountsChange}
+                          initialAccountTypeFilter={selectedTypes.length === 1 ? selectedTypes[0] : undefined}
+                          tone="exclude"
+                          emptyHint="勾选需要从所选类型中排除的账号"
+                          compact
+                        />
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+
+                {/* 最终生效预览条 */}
+                {selectedTypes.length > 0 ? (
+                  resolvedCategoryAccountCount === 0 ? (
+                    <p className="text-[11px] text-amber-600">
+                      当前范围内暂无启用账号；计划可以保存，但到点时会跳过直到有可用账号。
+                    </p>
+                  ) : (selectedTypes.length > 1 || extraAccounts.size > 0 || excludedAccounts.size > 0) ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-primary/25 bg-primary/[0.04] px-3 py-1.5 text-[11.5px]">
+                      <span className="text-muted-foreground">去重合并后实际抓取范围：</span>
+                      <span className="font-medium tabular-nums text-foreground">
+                        {resolvedCategoryPlatformCount} 个平台 · {resolvedCategoryAccountCount} 个启用账号
+                      </span>
+                    </div>
+                  ) : null
+                ) : null}
               </div>
-            ) : totalActiveAccounts === 0 ? (
+            ) : (
+              /* 指定账号模式 */
+              <div className="grid gap-1.5">
+                <ScheduleAccountPicker
+                  platforms={platforms}
+                  accountTypes={accountTypes}
+                  selected={pinnedAccounts}
+                  onChange={setPinnedAccounts}
+                  initialAccountTypeFilter={pickerTypeHint}
+                  tone="include"
+                  emptyHint="按关键词、账号类型或平台筛选，勾选任意账号"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  系统将自动按已选启用账号的所属平台分组生成任务，无需再手动选平台；如账号后续停用，触发时会自动跳过。
+                </p>
+              </div>
+            )}
+          </div>
+
+          {/* 执行节点（Worker） */}
+          <div className="grid gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="inline-flex items-center gap-1.5">
+                <Server className="size-3.5 text-muted-foreground" />
+                <span>执行节点（Worker）</span>
+              </Label>
+              <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                <span className="tabular-nums">
+                  {workersQuery.isPending
+                    ? '检测在线节点…'
+                    : `当前在线 ${aliveWorkers.length} 台`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void workersQuery.refetch()}
+                  className="inline-flex items-center gap-1 text-primary hover:opacity-75"
+                >
+                  <RefreshCw className={cn('size-3', workersQuery.isFetching && 'animate-spin')} />
+                  刷新
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => setTargetWorkerId('')}
+                className={cn(
+                  'flex items-start gap-2.5 rounded-md border px-3 py-2 text-left transition-colors',
+                  !targetWorkerId
+                    ? 'border-primary/50 bg-primary/[0.07]'
+                    : 'border-border hover:border-muted-foreground/35',
+                )}
+              >
+                <Cpu className={cn('mt-0.5 size-4 shrink-0', !targetWorkerId ? 'text-primary' : 'text-muted-foreground')} />
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-medium">任意在线节点（自动分配）</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                    由当前可用的 Worker 自动领取执行
+                  </div>
+                </div>
+              </button>
+
+              {aliveWorkers.map((worker) => {
+                const selected = targetWorkerId === worker.id
+                const osLabel = formatPlatformOs(worker.platform)
+                const queueBadge = formatWorkerQueueBadge(worker.queue)
+                return (
+                  <button
+                    key={worker.id}
+                    type="button"
+                    onClick={() => setTargetWorkerId(worker.id)}
+                    className={cn(
+                      'flex items-start gap-2.5 rounded-md border px-3 py-2 text-left transition-colors',
+                      selected
+                        ? 'border-primary/50 bg-primary/[0.07]'
+                        : 'border-border hover:border-muted-foreground/35',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'mt-1.5 size-2 shrink-0 rounded-full',
+                        worker.status === 'busy'
+                          ? 'bg-sky-500 animate-pulse'
+                          : 'bg-emerald-500',
+                      )}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[12.5px] font-medium text-foreground">{worker.name}</span>
+                        <span
+                          className={cn(
+                            'rounded px-1 py-0.5 text-[10px] font-medium',
+                            worker.status === 'busy'
+                              ? 'bg-sky-500/12 text-sky-600 dark:text-sky-400'
+                              : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-400',
+                          )}
+                        >
+                          {worker.status === 'busy' ? '执行中' : '空闲'}
+                        </span>
+                        {queueBadge ? (
+                          <span className="rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground">
+                            {queueBadge}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                        {[worker.id !== worker.name ? worker.id : '', osLabel, formatHeartbeatAge(worker.lastHeartbeatAgeMs)]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </div>
+                    </div>
+                  </button>
+                )
+              })}
+
+              {selectedOfflineWorker ? (
+                <button
+                  type="button"
+                  onClick={() => setTargetWorkerId(selectedOfflineWorker.id)}
+                  className="flex items-start gap-2.5 rounded-md border border-amber-500/50 bg-amber-500/[0.08] px-3 py-2 text-left"
+                >
+                  <span className="mt-1.5 size-2 shrink-0 rounded-full bg-amber-500" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-[12.5px] font-medium text-foreground">{selectedOfflineWorker.name}</span>
+                      <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                        当前离线
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-amber-700/90 dark:text-amber-400">
+                      任务会等待该节点重新上线后再执行，或可改选上方在线节点
+                    </div>
+                  </div>
+                </button>
+              ) : null}
+            </div>
+
+            {workersQuery.data?.migrationRequired ? (
               <p className="text-[11px] text-amber-600">
-                当前该账号类型下暂无启用账号；计划可以保存，但到点时会跳过直到添加账号。
+                数据库尚未创建 <code>worker_nodes</code> 表，执行 <code>apps/crawler/db/worker-nodes-upgrade.sql</code> 后即可在此看到自动上报的在线节点。
+              </p>
+            ) : !workersQuery.isPending && aliveWorkers.length === 0 ? (
+              <p className="text-[11px] text-muted-foreground">
+                当前未检测到在线 Worker 节点；在任意机器运行 <code>pnpm worker</code> 后会自动上线并出现在此列表中。
               </p>
             ) : null}
           </div>

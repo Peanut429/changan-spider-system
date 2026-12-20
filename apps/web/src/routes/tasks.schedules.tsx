@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   Repeat,
+  Server,
   Trash2,
 } from 'lucide-react'
 import { motion, useReducedMotion } from 'motion/react'
@@ -23,6 +24,7 @@ import {
   getAccountTypes,
   getPlatforms,
   getSchedules,
+  getWorkers,
   setScheduleEnabled,
   triggerSchedule,
 } from '@/lib/api'
@@ -54,7 +56,39 @@ export const Route = createFileRoute('/tasks/schedules')({
   component: TaskSchedulesPage,
 })
 
+function scheduleScopeHeading(schedule: TaskSchedule): string {
+  if (schedule.accountMode === 'accounts') {
+    const names = (schedule.selectedAccounts || [])
+      .slice(0, 2)
+      .map((a) => a.displayName || a.handle)
+      .join('、')
+    const total = schedule.accountIds.length || schedule.selectedAccounts.length
+    if (!names) return `指定 ${total} 个账号`
+    return total > 2 ? `${names} 等 ${total} 个账号` : names
+  }
+  const types = schedule.accountTypes?.length
+    ? schedule.accountTypes
+    : schedule.accountType
+      ? [schedule.accountType]
+      : []
+  return types.length ? types.join('、') : '—'
+}
+
 function platformScopeText(schedule: TaskSchedule, platformMap: Map<string, Platform>): string {
+  if (schedule.accountMode === 'accounts') {
+    const platNames = (schedule.platformBreakdown || [])
+      .slice(0, 3)
+      .map((p) => `${p.name} ${p.accountCount}`)
+      .join(' · ')
+    const inactiveHint = schedule.inactiveSelectedCount > 0
+      ? `（另有 ${schedule.inactiveSelectedCount} 已停用）`
+      : ''
+    if (platNames) {
+      const more = schedule.platformBreakdown.length > 3 ? ` 等 ${schedule.platformBreakdown.length} 平台` : ''
+      return `${platNames}${more}${inactiveHint}`
+    }
+    return `${schedule.activePlatformCount} 平台 · ${schedule.activeAccountCount} 启用账号${inactiveHint}`
+  }
   if (schedule.platformMode === 'all_active') {
     return `全部有账号平台（${schedule.activePlatformCount} 平台 · ${schedule.activeAccountCount} 账号）`
   }
@@ -136,7 +170,7 @@ function TriggerScheduleButton({
         <AlertDialogHeader>
           <AlertDialogTitle>立即执行「{schedule.name}」？</AlertDialogTitle>
           <AlertDialogDescription>
-            将按今天（{todayKey()}，北京时间）的窗口规则「{formatWindowSummary(schedule.windowMode, schedule.windowConfig)}」立即生成 {schedule.activePlatformCount} 个平台的抓取任务并进入待执行队列。不会改变原本的周期排期。
+            将按今天（{todayKey()}，北京时间）的窗口规则「{formatWindowSummary(schedule.windowMode, schedule.windowConfig)}」立即生成 {schedule.activePlatformCount} 个平台（{schedule.activeAccountCount} 个启用账号）的抓取任务并进入待执行队列。不会改变原本的周期排期。
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -163,6 +197,11 @@ function TaskSchedulesPage() {
   })
   const platformsQuery = useQuery({ queryKey: ['platforms'], queryFn: getPlatforms })
   const accountTypesQuery = useQuery({ queryKey: ['account-types'], queryFn: getAccountTypes })
+  const workersQuery = useQuery({
+    queryKey: ['workers'],
+    queryFn: getWorkers,
+    refetchInterval: 15_000,
+  })
 
   useEffect(() => {
     document.documentElement.classList.add('cx-page')
@@ -176,9 +215,17 @@ function TaskSchedulesPage() {
 
   const schedules = schedulesQuery.data?.schedules ?? []
   const enabledCount = schedules.filter((s) => s.enabled).length
+  const aliveWorkers = useMemo(
+    () => (workersQuery.data?.workers ?? []).filter((w) => w.alive),
+    [workersQuery.data],
+  )
+  const workerMap = useMemo(
+    () => new Map((workersQuery.data?.workers ?? []).map((w) => [w.id, w])),
+    [workersQuery.data],
+  )
 
   const refresh = () => {
-    void schedulesQuery.refetch()
+    void Promise.all([schedulesQuery.refetch(), workersQuery.refetch()])
   }
 
   const handleToggleEnabled = async (schedule: TaskSchedule, nextEnabled: boolean) => {
@@ -262,7 +309,7 @@ function TaskSchedulesPage() {
           trailLength={0.3}
           glow={0.6}
           hover="lap"
-          disabled={!platformsQuery.data?.platforms.length || !accountTypesQuery.data?.accountTypes.length || schedulesQuery.data?.migrationRequired}
+          disabled={!platformsQuery.data?.platforms.length || schedulesQuery.data?.migrationRequired}
           onClick={() => {
             setEditing(null)
             setCreateOpen(true)
@@ -290,12 +337,39 @@ function TaskSchedulesPage() {
       ) : null}
 
       <section className="cx-section">
-        <div className="cx-section-head">
-          <h2 className="cx-h2">全部计划</h2>
-          <span className="cx-count">
-            共 {schedules.length} 条 · {enabledCount} 条启用中
-            {schedules.length - enabledCount > 0 ? ` · ${schedules.length - enabledCount} 条已停用` : ''}
-          </span>
+        <div className="cx-section-head flex-wrap gap-2">
+          <div className="flex items-center gap-2">
+            <h2 className="cx-h2">全部计划</h2>
+            <span className="cx-count">
+              共 {schedules.length} 条 · {enabledCount} 条启用中
+              {schedules.length - enabledCount > 0 ? ` · ${schedules.length - enabledCount} 条已停用` : ''}
+            </span>
+          </div>
+          {!workersQuery.data?.migrationRequired ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+              <span className="inline-flex items-center gap-1 text-muted-foreground">
+                <Server className="size-3.5" />
+                <span>在线节点 {aliveWorkers.length} 台</span>
+              </span>
+              {aliveWorkers.map((worker) => (
+                <span
+                  key={worker.id}
+                  title={`节点ID：${worker.id}${worker.hostname ? `\n主机：${worker.hostname}` : ''}${worker.platform ? `\n系统：${worker.platform}` : ''}`}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border/80 bg-background/70 px-2 py-0.5 text-[11px]"
+                >
+                  <span
+                    className={
+                      worker.status === 'busy'
+                        ? 'size-1.5 rounded-full bg-sky-500 animate-pulse'
+                        : 'size-1.5 rounded-full bg-emerald-500'
+                    }
+                  />
+                  <span className="font-medium text-foreground">{worker.name}</span>
+                  <span className="text-muted-foreground">{worker.status === 'busy' ? '执行中' : '空闲'}</span>
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         <motion.div
@@ -312,7 +386,7 @@ function TaskSchedulesPage() {
                 <tr>
                   <th>启用</th>
                   <th>计划名称</th>
-                  <th>账号类型与平台</th>
+                  <th>账号范围与平台</th>
                   <th>触发频率与数据范围</th>
                   <th>下次执行</th>
                   <th>最近一次</th>
@@ -356,16 +430,60 @@ function TaskSchedulesPage() {
                               </span>
                             ) : null}
                           </div>
-                          <span className="text-[11px] text-muted-foreground">
-                            {schedule.priority !== 100 ? `优先级 ${schedule.priority}` : '默认优先级'}
-                            {schedule.taskLimit > 0 ? ` · 上限 ${schedule.taskLimit}` : ''}
-                            {schedule.cadenceType === 'hourly' ? ' · 不平铺至日常任务列表' : ''}
+                          <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                            <span>{schedule.priority !== 100 ? `优先级 ${schedule.priority}` : '默认优先级'}</span>
+                            {schedule.taskLimit > 0 ? <span>· 上限 {schedule.taskLimit}</span> : null}
+                            {schedule.targetWorkerId ? (() => {
+                              const live = workerMap.get(schedule.targetWorkerId) || schedule.targetWorker
+                              const isAlive = Boolean(live?.alive)
+                              return (
+                                <span
+                                  className={
+                                    isAlive
+                                      ? 'inline-flex items-center gap-1 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-400'
+                                      : 'inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-400'
+                                  }
+                                  title={isAlive ? `指定节点在线（${live?.status === 'busy' ? '执行中' : '空闲'}）` : '指定节点当前离线，任务将等待该节点上线后执行'}
+                                >
+                                  <span className={isAlive ? 'size-1.5 rounded-full bg-emerald-500' : 'size-1.5 rounded-full bg-amber-500'} />
+                                  节点：{live?.name || schedule.targetWorkerId}
+                                  {!isAlive ? '（离线）' : ''}
+                                </span>
+                              )
+                            })() : null}
+                            {schedule.cadenceType === 'hourly' ? <span>· 不平铺至日常任务列表</span> : null}
                           </span>
                         </div>
                       </td>
-                      <td data-label="账号类型与平台">
+                      <td data-label="账号范围与平台">
                         <div className="flex flex-col gap-0.5">
-                          <span className="font-medium">{schedule.accountType || '—'}</span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {schedule.accountMode === 'accounts' ? (
+                              <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-400">
+                                指定账号
+                              </span>
+                            ) : null}
+                            <span
+                              className="max-w-[240px] truncate font-medium"
+                              title={
+                                schedule.accountMode === 'accounts'
+                                  ? (schedule.selectedAccounts || []).map((a) => `${a.platformName}/${a.handle}`).join('\n')
+                                  : scheduleScopeHeading(schedule)
+                              }
+                            >
+                              {scheduleScopeHeading(schedule)}
+                            </span>
+                            {schedule.accountMode === 'category' && schedule.accountIds.length > 0 ? (
+                              <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                                +{schedule.accountIds.length} 追加
+                              </span>
+                            ) : null}
+                            {schedule.accountMode === 'category' && schedule.excludedAccountIds.length > 0 ? (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                                -{schedule.excludedAccountIds.length} 排除
+                              </span>
+                            ) : null}
+                          </div>
                           <span
                             className={
                               schedule.activeAccountCount > 0

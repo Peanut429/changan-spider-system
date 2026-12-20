@@ -18,7 +18,12 @@ create table if not exists task_schedules (
   id text primary key,
   name text not null,
   enabled boolean not null default true,
-  category_id text not null references account_categories(id),
+  category_id text references account_categories(id),
+  account_mode text not null default 'category',
+  category_ids jsonb not null default '[]'::jsonb,
+  account_ids jsonb not null default '[]'::jsonb,
+  excluded_account_ids jsonb not null default '[]'::jsonb,
+  target_worker_id text,
   platform_mode text not null default 'all_active',
   platform_ids jsonb not null default '[]'::jsonb,
   task_limit int not null default 0,
@@ -35,6 +40,9 @@ create table if not exists task_schedules (
   last_error text,
   created_ts_ms bigint not null,
   updated_ts_ms bigint not null,
+  constraint ck_task_schedules_account_mode check (
+    account_mode in ('category', 'accounts')
+  ),
   constraint ck_task_schedules_platform_mode check (
     platform_mode in ('all_active', 'selected')
   ),
@@ -59,7 +67,12 @@ comment on table task_schedules is '周期抓取任务计划（到点动态生�
 comment on column task_schedules.id is '计划id';
 comment on column task_schedules.name is '计划名称';
 comment on column task_schedules.enabled is '是否启用；停用后不再生成新任务';
-comment on column task_schedules.category_id is '目标账号类型id（account_categories.id）';
+comment on column task_schedules.category_id is '单账号类型模式下的主账号类型id（account_categories.id）；多类型或指定账号模式可为空';
+comment on column task_schedules.account_mode is '账号选择模式：category（按账号类型，可多选并支持追加/排除）/ accounts（指定具体账号）';
+comment on column task_schedules.category_ids is 'account_mode=category 时选中的账号类型id数组（account_categories.id）';
+comment on column task_schedules.account_ids is '指定账号id数组（social_accounts.id）：accounts 模式下为全部目标账号，category 模式下为额外追加账号';
+comment on column task_schedules.excluded_account_ids is 'account_mode=category 时从类型结果中排除的账号id数组（social_accounts.id）';
+comment on column task_schedules.target_worker_id is '指定执行该周期计划任务的 worker 节点id（worker_nodes.id）；为空表示由任意可用节点领取';
 comment on column task_schedules.platform_mode is '平台策略：all_active（自动取该类型有启用账号的全部平台）/ selected（指定平台）';
 comment on column task_schedules.platform_ids is 'platform_mode=selected 时的平台id数组（platforms.id）';
 comment on column task_schedules.task_limit is '每个生成任务的内容上限，0 表示不限制';

@@ -10,15 +10,24 @@ import {
   dateKeyInTimeZone,
   extractDateFromSlotKey,
   formatHourlySlotKey,
+  formatScheduleScopeLabel,
   isValidDateKey,
   normalizeScheduleRule,
+  type ScheduleAccountMode,
   type ScheduleCadenceConfig,
   type ScheduleCadenceType,
   type SchedulePlatformMode,
   type ScheduleWindowConfig,
   type ScheduleWindowMode,
 } from "@changan/db/schedule-calc";
-import { triggerScheduleNow } from "@changan/db/schedules";
+import {
+  normalizeScheduleScopeFromRow,
+  parseStringIdList,
+  resolveScheduleTargets,
+  triggerScheduleNow,
+  type ScheduleAccountScope,
+} from "@changan/db/schedules";
+import { workerNodeDto, type WorkerNodeDto } from "./workers.server.ts";
 
 const TIME_ZONE = process.env.SCRAPE_TIMEZONE || SCHEDULE_DEFAULT_TIME_ZONE;
 
@@ -33,18 +42,68 @@ function iso(ms: unknown): string | null {
   return Number.isFinite(n) && n > 0 ? new Date(n).toISOString() : null;
 }
 
-function parsePlatformIds(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return [...new Set(raw.map((value) => text(value)).filter(Boolean))];
+type ScheduleAccountRef = {
+  id: string;
+  platformId: string;
+  platformCode: string;
+  platformName: string;
+  handle: string;
+  displayName: string | null;
+  active: boolean;
+  accountTypes: string[];
+};
+
+type ScheduleHydratedMeta = {
+  scope: ScheduleAccountScope;
+  accountTypes: string[];
+  selectedAccounts: ScheduleAccountRef[];
+  excludedAccounts: ScheduleAccountRef[];
+  platformCount: number;
+  accountCount: number;
+  inactiveSelectedCount: number;
+  platformBreakdown: Array<{ id: string; code: string; name: string; accountCount: number }>;
+  targetWorker: WorkerNodeDto | null;
+};
+
+const MAX_SELECTED_ACCOUNTS = 2000;
+
+function isScheduleScopeMigrationError(error: any): boolean {
+  if (!error) return false;
+  if (error.code === "42703") return true; // undefined_column
+  if (error.code === "23502" && String(error.column || "") === "category_id") return true; // not_null_violation
+  return false;
 }
 
-function scheduleDto(row: any, activeStats?: { platformCount: number; accountCount: number }): Json {
+function wrapScheduleMigrationError(error: any): never {
+  if (isScheduleScopeMigrationError(error)) {
+    throw new Error("数据库尚未升级周期计划字段，请先执行 apps/crawler/db/task-schedules-account-scope-upgrade.sql 与 worker-nodes-upgrade.sql");
+  }
+  throw error;
+}
+
+function scheduleDto(row: any, meta?: ScheduleHydratedMeta): Json {
   const cadenceType = row.cadence_type as ScheduleCadenceType;
   const cadenceConfig = (row.cadence_config || {}) as ScheduleCadenceConfig;
   const windowMode = row.window_mode as ScheduleWindowMode;
   const windowConfig = (row.window_config || {}) as ScheduleWindowConfig;
   const timezone = row.timezone || TIME_ZONE;
   const nextRunAtMs = row.next_run_at_ms == null ? null : Number(row.next_run_at_ms);
+
+  const scope = meta?.scope ?? normalizeScheduleScopeFromRow(row);
+  const accountTypes = meta?.accountTypes ?? (row.category_name ? [String(row.category_name)] : []);
+  const selectedAccounts = meta?.selectedAccounts ?? [];
+  const excludedAccounts = meta?.excludedAccounts ?? [];
+  const activePlatformCount = meta?.platformCount ?? 0;
+  const activeAccountCount = meta?.accountCount ?? 0;
+  const inactiveSelectedCount = meta?.inactiveSelectedCount ?? 0;
+
+  const scopeSummary = formatScheduleScopeLabel({
+    accountMode: scope.accountMode,
+    accountTypes,
+    accountCount: scope.accountMode === "accounts" ? scope.accountIds.length : activeAccountCount,
+    extraAccountCount: scope.accountMode === "category" ? scope.accountIds.length : 0,
+    excludedAccountCount: scope.excludedAccountIds.length,
+  });
 
   let nextRunDate: string | null = null;
   let nextWindowStart: string | null = null;
@@ -66,10 +125,23 @@ function scheduleDto(row: any, activeStats?: { platformCount: number; accountCou
     id: row.id,
     name: row.name,
     enabled: Boolean(row.enabled),
-    categoryId: row.category_id,
-    accountType: row.category_name || "",
-    platformMode: row.platform_mode as SchedulePlatformMode,
-    platformIds: parsePlatformIds(row.platform_ids),
+    accountMode: scope.accountMode,
+    categoryId: scope.accountMode === "category" && scope.categoryIds.length === 1
+      ? scope.categoryIds[0]
+      : (row.category_id || null),
+    categoryIds: scope.categoryIds,
+    accountType: scope.accountMode === "category" ? (accountTypes[0] || row.category_name || "") : "",
+    accountTypes,
+    accountIds: scope.accountIds,
+    excludedAccountIds: scope.excludedAccountIds,
+    selectedAccounts,
+    excludedAccounts,
+    scopeSummary,
+    platformMode: scope.platformMode,
+    platformIds: scope.platformIds,
+    platformBreakdown: meta?.platformBreakdown ?? [],
+    targetWorkerId: text(row.target_worker_id) || null,
+    targetWorker: meta?.targetWorker ?? null,
     taskLimit: Number(row.task_limit || 0),
     priority: Number(row.priority ?? 100),
     timezone,
@@ -87,46 +159,125 @@ function scheduleDto(row: any, activeStats?: { platformCount: number; accountCou
     lastRunSlot: row.last_run_date || null,
     lastTaskCount: Number(row.last_task_count || 0),
     lastError: row.last_error || null,
-    activePlatformCount: activeStats?.platformCount ?? 0,
-    activeAccountCount: activeStats?.accountCount ?? 0,
+    activePlatformCount,
+    activeAccountCount,
+    inactiveSelectedCount,
     createdAt: iso(row.created_ts_ms),
     updatedAt: iso(row.updated_ts_ms),
   };
 }
 
-async function resolveCategory(pool: Pool, accountType: string): Promise<{ id: string; name: string }> {
-  const name = text(accountType);
-  if (!name) throw new Error("请选择账号类型");
-  const existing = await pool.query(
-    "select id, name from account_categories where (code = $1 or name = $1) and active = true limit 1",
-    [name],
-  );
-  if (!existing.rows.length) {
-    throw new Error(`账号类型不存在：${name}`);
+async function resolveCategories(
+  pool: Pool,
+  rawTypes: string[],
+  options: { requireNonEmpty?: boolean } = {},
+): Promise<Array<{ id: string; name: string }>> {
+  const names = [...new Set(rawTypes.map((v) => text(v)).filter(Boolean))];
+  if (!names.length) {
+    if (options.requireNonEmpty) throw new Error("请至少选择一个账号类型");
+    return [];
   }
-  return { id: existing.rows[0].id, name: existing.rows[0].name };
+  const existing = await pool.query(
+    `select id, code, name
+       from account_categories
+      where active = true
+        and (code = any($1::text[]) or name = any($1::text[]))`,
+    [names],
+  );
+  const byKey = new Map<string, { id: string; name: string }>();
+  for (const row of existing.rows as any[]) {
+    const entry = { id: row.id, name: row.name };
+    byKey.set(row.code, entry);
+    byKey.set(row.name, entry);
+  }
+  const resolved: Array<{ id: string; name: string }> = [];
+  const seenIds = new Set<string>();
+  const missing: string[] = [];
+  for (const name of names) {
+    const match = byKey.get(name);
+    if (!match) {
+      missing.push(name);
+      continue;
+    }
+    if (!seenIds.has(match.id)) {
+      seenIds.add(match.id);
+      resolved.push(match);
+    }
+  }
+  if (missing.length && options.requireNonEmpty) {
+    throw new Error(`账号类型不存在：${missing.join("、")}`);
+  }
+  return resolved;
+}
+
+async function validateAccountIdsExist(pool: Pool, ids: string[], label: string): Promise<string[]> {
+  const unique = parseStringIdList(ids);
+  if (unique.length > MAX_SELECTED_ACCOUNTS) {
+    throw new Error(`${label}最多选择 ${MAX_SELECTED_ACCOUNTS} 个账号`);
+  }
+  if (!unique.length) return [];
+  const res = await pool.query(
+    "select id from social_accounts where id = any($1::text[])",
+    [unique],
+  );
+  const found = new Set((res.rows as any[]).map((r) => String(r.id)));
+  const missing = unique.filter((id) => !found.has(id));
+  if (missing.length) {
+    throw new Error(`${label}包含不存在的账号（共 ${missing.length} 个）`);
+  }
+  return unique;
 }
 
 async function validateSchedulePayload(pool: Pool, body: Json) {
-  const category = await resolveCategory(pool, body.accountType);
-  const platformMode = text(body.platformMode || "all_active") as SchedulePlatformMode;
-  if (platformMode !== "all_active" && platformMode !== "selected") {
-    throw new Error("平台策略无效");
+  const rawMode = text(body.accountMode || "category");
+  if (rawMode !== "category" && rawMode !== "accounts") {
+    throw new Error("账号选择模式无效");
   }
+  const accountMode = rawMode as ScheduleAccountMode;
 
+  let categories: Array<{ id: string; name: string }> = [];
+  let platformMode: SchedulePlatformMode = "all_active";
   let platformIds: string[] = [];
-  if (platformMode === "selected") {
-    platformIds = parsePlatformIds(body.platformIds);
-    if (!platformIds.length) throw new Error("指定平台模式下至少选择一个平台");
-    if (platformIds.length > 50) throw new Error("最多选择 50 个平台");
-    const platResult = await pool.query(
-      "select id, name, enabled from platforms where id = any($1::text[])",
-      [platformIds],
-    );
-    const byId = new Map<string, any>(platResult.rows.map((r: any) => [r.id, r]));
-    const invalid = platformIds.filter((id) => !byId.get(id)?.enabled);
-    if (invalid.length) {
-      throw new Error(`平台不存在或已停用：${invalid.map((id) => byId.get(id)?.name || id).join("、")}`);
+  let accountIds: string[] = [];
+  let excludedAccountIds: string[] = [];
+
+  if (accountMode === "category") {
+    const rawTypes = Array.isArray(body.accountTypes)
+      ? body.accountTypes.map((v: unknown) => text(v)).filter(Boolean)
+      : body.accountType
+        ? [text(body.accountType)]
+        : [];
+    categories = await resolveCategories(pool, rawTypes, { requireNonEmpty: true });
+
+    const rawPlatformMode = text(body.platformMode || "all_active") as SchedulePlatformMode;
+    if (rawPlatformMode !== "all_active" && rawPlatformMode !== "selected") {
+      throw new Error("平台策略无效");
+    }
+    platformMode = rawPlatformMode;
+
+    if (platformMode === "selected") {
+      platformIds = parseStringIdList(body.platformIds);
+      if (!platformIds.length) throw new Error("指定平台模式下至少选择一个平台");
+      if (platformIds.length > 50) throw new Error("最多选择 50 个平台");
+      const platResult = await pool.query(
+        "select id, name, enabled from platforms where id = any($1::text[])",
+        [platformIds],
+      );
+      const byId = new Map<string, any>(platResult.rows.map((r: any) => [r.id, r]));
+      const invalid = platformIds.filter((id) => !byId.get(id)?.enabled);
+      if (invalid.length) {
+        throw new Error(`平台不存在或已停用：${invalid.map((id) => byId.get(id)?.name || id).join("、")}`);
+      }
+    }
+
+    excludedAccountIds = await validateAccountIdsExist(pool, body.excludedAccountIds, "排除账号");
+    const excludedSet = new Set(excludedAccountIds);
+    const rawExtra = parseStringIdList(body.accountIds).filter((id) => !excludedSet.has(id));
+    accountIds = await validateAccountIdsExist(pool, rawExtra, "追加账号");
+  } else {
+    accountIds = await validateAccountIdsExist(pool, body.accountIds, "指定账号");
+    if (!accountIds.length) {
+      throw new Error("指定账号模式下至少选择一个账号");
     }
   }
 
@@ -148,9 +299,17 @@ async function validateSchedulePayload(pool: Pool, body: Json) {
     windowConfig: body.windowConfig,
   });
 
+  const scopeLabel = formatScheduleScopeLabel({
+    accountMode,
+    accountTypes: categories.map((c) => c.name),
+    accountCount: accountIds.length,
+    extraAccountCount: accountMode === "category" ? accountIds.length : 0,
+    excludedAccountCount: excludedAccountIds.length,
+  });
+
   const rawName = text(body.name);
   const name = rawName || buildDefaultScheduleName(
-    category.name,
+    scopeLabel,
     rule.cadenceType,
     rule.cadenceConfig,
     rule.windowMode,
@@ -159,80 +318,286 @@ async function validateSchedulePayload(pool: Pool, body: Json) {
   if (name.length > 120) throw new Error("计划名称不能超过 120 个字符");
 
   const enabled = body.enabled === undefined ? true : Boolean(body.enabled);
+  const primaryCategoryId = accountMode === "category" && categories.length === 1 ? categories[0].id : null;
+  const targetWorkerId = text(body.targetWorkerId) || null;
+  if (targetWorkerId && targetWorkerId.length > 64) {
+    throw new Error("执行节点标识不能超过 64 个字符");
+  }
 
   return {
     name,
     enabled,
-    category,
+    accountMode,
+    primaryCategoryId,
+    categoryIds: categories.map((c) => c.id),
+    accountTypes: categories.map((c) => c.name),
     platformMode,
     platformIds,
+    accountIds,
+    excludedAccountIds,
+    targetWorkerId,
     taskLimit,
     priority,
     rule,
   };
 }
 
-async function computeCoverageMap(
+async function hydrateSchedules(
   pool: Pool,
   rows: any[],
-): Promise<Map<string, { platformCount: number; accountCount: number }>> {
-  const map = new Map<string, { platformCount: number; accountCount: number }>();
+): Promise<Map<string, ScheduleHydratedMeta>> {
+  const map = new Map<string, ScheduleHydratedMeta>();
   if (!rows.length) return map;
 
-  const categoryIds = [...new Set(rows.map((r) => r.category_id).filter(Boolean))];
-  if (!categoryIds.length) return map;
+  const scopesById = new Map<string, ScheduleAccountScope>();
+  const allCategoryIds = new Set<string>();
+  const allAccountIds = new Set<string>();
+  const allWorkerIds = new Set<string>();
 
-  const counts = await pool.query(
-    `select m.category_id, a.platform_id, count(*)::int as cnt
-       from account_category_members m
-       join social_accounts a on a.id = m.account_id and a.active = true
-       join platforms p on p.id = a.platform_id and p.enabled = true
-      where m.category_id = any($1::text[])
-      group by m.category_id, a.platform_id`,
-    [categoryIds],
-  );
+  for (const row of rows) {
+    const scope = normalizeScheduleScopeFromRow(row);
+    scopesById.set(row.id, scope);
+    for (const cid of scope.categoryIds) allCategoryIds.add(cid);
+    for (const aid of scope.accountIds) allAccountIds.add(aid);
+    for (const aid of scope.excludedAccountIds) allAccountIds.add(aid);
+    const wid = text(row.target_worker_id);
+    if (wid) allWorkerIds.add(wid);
+  }
 
-  const byCategory = new Map<string, Map<string, number>>();
-  for (const r of counts.rows) {
-    let platMap = byCategory.get(r.category_id);
-    if (!platMap) {
-      platMap = new Map();
-      byCategory.set(r.category_id, platMap);
+  const workerById = new Map<string, WorkerNodeDto>();
+  if (allWorkerIds.size > 0) {
+    try {
+      const now = Date.now();
+      const workerRes = await pool.query(
+        "select * from worker_nodes where id = any($1::text[])",
+        [[...allWorkerIds]],
+      );
+      for (const r of workerRes.rows as any[]) {
+        workerById.set(String(r.id), workerNodeDto(r, now));
+      }
+    } catch (error: any) {
+      if (error?.code !== "42P01") throw error;
     }
-    platMap.set(r.platform_id, Number(r.cnt || 0));
+  }
+
+  const categoryNameById = new Map<string, string>();
+  const categoryAccounts = new Map<string, Array<{ accountId: string; platformId: string; platformCode: string; platformName: string }>>();
+  if (allCategoryIds.size > 0) {
+    const catIdList = [...allCategoryIds];
+    const [catRes, memRes] = await Promise.all([
+      pool.query(
+        "select id, name from account_categories where id = any($1::text[])",
+        [catIdList],
+      ),
+      pool.query(
+        `select m.category_id, a.id as account_id, p.id as platform_id, p.code as platform_code, p.name as platform_name
+           from account_category_members m
+           join social_accounts a on a.id = m.account_id and a.active = true
+           join platforms p on p.id = a.platform_id and p.enabled = true
+          where m.category_id = any($1::text[])`,
+        [catIdList],
+      ),
+    ]);
+    for (const r of catRes.rows as any[]) {
+      categoryNameById.set(r.id, r.name);
+    }
+    for (const r of memRes.rows as any[]) {
+      const list = categoryAccounts.get(r.category_id) || [];
+      list.push({
+        accountId: r.account_id,
+        platformId: r.platform_id,
+        platformCode: r.platform_code,
+        platformName: r.platform_name,
+      });
+      categoryAccounts.set(r.category_id, list);
+    }
+  }
+
+  type AccountRefRow = ScheduleAccountRef & { platformEnabled: boolean };
+  const accountById = new Map<string, AccountRefRow>();
+  if (allAccountIds.size > 0) {
+    const accRes = await pool.query(
+      `select a.id, a.platform_id, p.code as platform_code, p.name as platform_name, p.enabled as platform_enabled,
+              a.handle, a.display_name, a.active, a.account_type,
+              coalesce((
+                select array_agg(c.name order by case when c.name = '总部' then 0 else 1 end, c.name)
+                  from account_category_members m
+                  join account_categories c on c.id = m.category_id
+                 where m.account_id = a.id and c.active
+              ), array[]::text[]) as account_types
+         from social_accounts a
+         join platforms p on p.id = a.platform_id
+        where a.id = any($1::text[])`,
+      [[...allAccountIds]],
+    );
+    for (const r of accRes.rows as any[]) {
+      const types: string[] = Array.isArray(r.account_types) ? r.account_types : [];
+      accountById.set(r.id, {
+        id: r.id,
+        platformId: r.platform_id,
+        platformCode: r.platform_code,
+        platformName: r.platform_name,
+        platformEnabled: Boolean(r.platform_enabled),
+        handle: r.handle,
+        displayName: r.display_name || null,
+        active: Boolean(r.active),
+        accountTypes: types.length ? types : r.account_type ? [r.account_type] : [],
+      });
+    }
   }
 
   for (const row of rows) {
-    const platMap = byCategory.get(row.category_id);
-    if (!platMap) {
-      map.set(row.id, { platformCount: 0, accountCount: 0 });
-      continue;
-    }
-    if (row.platform_mode === "selected") {
-      const selected = new Set(parsePlatformIds(row.platform_ids));
-      let platformCount = 0;
-      let accountCount = 0;
-      for (const [platformId, count] of platMap.entries()) {
-        if (selected.has(platformId) && count > 0) {
-          platformCount += 1;
-          accountCount += count;
+    const scope = scopesById.get(row.id)!;
+    const accountTypes = scope.accountMode === "category"
+      ? scope.categoryIds.map((id) => categoryNameById.get(id) || (id === row.category_id ? row.category_name : null) || id)
+      : [];
+    const selectedAccounts = scope.accountIds
+      .map((id) => accountById.get(id))
+      .filter((item): item is AccountRefRow => Boolean(item))
+      .map(({ platformEnabled: _, ...ref }) => ref);
+    const excludedAccounts = scope.excludedAccountIds
+      .map((id) => accountById.get(id))
+      .filter((item): item is AccountRefRow => Boolean(item))
+      .map(({ platformEnabled: _, ...ref }) => ref);
+
+    const excludedSet = new Set(scope.excludedAccountIds);
+    const activeByAccount = new Map<string, { platformId: string; platformCode: string; platformName: string }>();
+    let inactiveSelectedCount = 0;
+
+    if (scope.accountMode === "accounts") {
+      let activeSelected = 0;
+      for (const id of scope.accountIds) {
+        const ref = accountById.get(id);
+        if (ref && ref.active && ref.platformEnabled) {
+          activeSelected += 1;
+          activeByAccount.set(ref.id, {
+            platformId: ref.platformId,
+            platformCode: ref.platformCode,
+            platformName: ref.platformName,
+          });
         }
       }
-      map.set(row.id, { platformCount, accountCount });
+      inactiveSelectedCount = Math.max(0, scope.accountIds.length - activeSelected);
     } else {
-      let platformCount = 0;
-      let accountCount = 0;
-      for (const count of platMap.values()) {
-        if (count > 0) {
-          platformCount += 1;
-          accountCount += count;
+      const allowedPlatforms = scope.platformMode === "selected" ? new Set(scope.platformIds) : null;
+      for (const cid of scope.categoryIds) {
+        for (const item of categoryAccounts.get(cid) || []) {
+          if (excludedSet.has(item.accountId)) continue;
+          if (allowedPlatforms && !allowedPlatforms.has(item.platformId)) continue;
+          activeByAccount.set(item.accountId, {
+            platformId: item.platformId,
+            platformCode: item.platformCode,
+            platformName: item.platformName,
+          });
         }
       }
-      map.set(row.id, { platformCount, accountCount });
+      let activeExtra = 0;
+      for (const id of scope.accountIds) {
+        const ref = accountById.get(id);
+        if (ref && ref.active && ref.platformEnabled) {
+          activeExtra += 1;
+          if (!excludedSet.has(ref.id)) {
+            activeByAccount.set(ref.id, {
+              platformId: ref.platformId,
+              platformCode: ref.platformCode,
+              platformName: ref.platformName,
+            });
+          }
+        }
+      }
+      inactiveSelectedCount = Math.max(0, scope.accountIds.length - activeExtra);
     }
+
+    const byPlatform = new Map<string, { id: string; code: string; name: string; accountCount: number }>();
+    for (const entry of activeByAccount.values()) {
+      const existing = byPlatform.get(entry.platformId);
+      if (existing) {
+        existing.accountCount += 1;
+      } else {
+        byPlatform.set(entry.platformId, {
+          id: entry.platformId,
+          code: entry.platformCode,
+          name: entry.platformName,
+          accountCount: 1,
+        });
+      }
+    }
+    const platformBreakdown = [...byPlatform.values()].sort((a, b) => a.code.localeCompare(b.code));
+
+    const targetWorkerId = text(row.target_worker_id) || null;
+    map.set(row.id, {
+      scope,
+      accountTypes,
+      selectedAccounts,
+      excludedAccounts,
+      platformCount: platformBreakdown.length,
+      accountCount: activeByAccount.size,
+      inactiveSelectedCount,
+      platformBreakdown,
+      targetWorker: targetWorkerId ? (workerById.get(targetWorkerId) ?? null) : null,
+    });
   }
 
   return map;
+}
+
+export async function previewScheduleScope(pool: Pool, body: Json): Promise<Json> {
+  const accountMode: ScheduleAccountMode = body.accountMode === "accounts" ? "accounts" : "category";
+  const platformMode: SchedulePlatformMode = accountMode === "category" && body.platformMode === "selected"
+    ? "selected"
+    : "all_active";
+  const rawTypes = Array.isArray(body.accountTypes)
+    ? body.accountTypes.map((v: unknown) => text(v)).filter(Boolean)
+    : body.accountType
+      ? [text(body.accountType)]
+      : [];
+  const categories = accountMode === "category"
+    ? await resolveCategories(pool, rawTypes, { requireNonEmpty: false })
+    : [];
+  const categoryIds = categories.map((c) => c.id);
+  const platformIds = platformMode === "selected" ? parseStringIdList(body.platformIds) : [];
+  const excludedAccountIds = accountMode === "category" ? parseStringIdList(body.excludedAccountIds) : [];
+  const excludedSet = new Set(excludedAccountIds);
+  const accountIds = parseStringIdList(body.accountIds).filter((id) => !excludedSet.has(id));
+
+  const scope: ScheduleAccountScope = {
+    accountMode,
+    categoryIds,
+    platformMode,
+    platformIds,
+    accountIds,
+    excludedAccountIds,
+  };
+
+  const targets = await resolveScheduleTargets(pool, scope);
+
+  const categoryPlatformCounts: Record<string, number> = {};
+  if (accountMode === "category" && categoryIds.length) {
+    const allPlatformTargets = platformMode === "all_active"
+      ? targets
+      : await resolveScheduleTargets(pool, {
+          ...scope,
+          platformMode: "all_active",
+          platformIds: [],
+          accountIds: [],
+        });
+    for (const p of allPlatformTargets.platforms) {
+      categoryPlatformCounts[p.id] = p.accountIds.length;
+    }
+  }
+
+  return {
+    activePlatformCount: targets.platforms.length,
+    activeAccountCount: targets.totalActiveAccounts,
+    inactiveSelectedCount: targets.inactiveSelectedCount,
+    platforms: targets.platforms.map((p) => ({
+      id: p.id,
+      code: p.code,
+      name: p.name,
+      accountCount: p.accountIds.length,
+    })),
+    categoryPlatformCounts,
+  };
 }
 
 const SCHEDULE_SELECT = `
@@ -244,8 +609,8 @@ const SCHEDULE_SELECT = `
 async function fetchScheduleById(pool: Pool, id: string): Promise<Json | null> {
   const result = await pool.query(`${SCHEDULE_SELECT} where s.id = $1`, [id]);
   if (!result.rows.length) return null;
-  const stats = await computeCoverageMap(pool, result.rows);
-  return scheduleDto(result.rows[0], stats.get(id));
+  const metaMap = await hydrateSchedules(pool, result.rows);
+  return scheduleDto(result.rows[0], metaMap.get(id));
 }
 
 export async function listSchedules(pool: Pool): Promise<{ schedules: Json[]; migrationRequired?: boolean }> {
@@ -254,9 +619,9 @@ export async function listSchedules(pool: Pool): Promise<{ schedules: Json[]; mi
       `${SCHEDULE_SELECT}
        order by s.enabled desc, s.next_run_at_ms asc nulls last, s.created_ts_ms desc`,
     );
-    const stats = await computeCoverageMap(pool, result.rows);
+    const metaMap = await hydrateSchedules(pool, result.rows);
     return {
-      schedules: result.rows.map((row: any) => scheduleDto(row, stats.get(row.id))),
+      schedules: result.rows.map((row: any) => scheduleDto(row, metaMap.get(row.id))),
     };
   } catch (error: any) {
     if (error?.code === "42P01") {
@@ -272,36 +637,47 @@ export async function createSchedule(pool: Pool, body: Json): Promise<Json> {
   const nextRunAtMs = data.enabled ? computeNextRunAtMs(data.rule, now) : null;
   const id = prefixedId("sched");
 
-  await pool.query(
-    `insert into task_schedules(
-       id, name, enabled, category_id, platform_mode, platform_ids,
-       task_limit, priority, timezone, cadence_type, cadence_config,
-       window_mode, window_config, next_run_at_ms, last_triggered_at_ms,
-       last_run_date, last_task_count, last_error, created_ts_ms, updated_ts_ms
-     ) values (
-       $1, $2, $3, $4, $5, $6::jsonb,
-       $7, $8, $9, $10, $11::jsonb,
-       $12, $13::jsonb, $14, null,
-       null, 0, null, $15, $15
-     )`,
-    [
-      id,
-      data.name,
-      data.enabled,
-      data.category.id,
-      data.platformMode,
-      JSON.stringify(data.platformIds),
-      data.taskLimit,
-      data.priority,
-      data.rule.timezone,
-      data.rule.cadenceType,
-      JSON.stringify(data.rule.cadenceConfig),
-      data.rule.windowMode,
-      JSON.stringify(data.rule.windowConfig),
-      nextRunAtMs,
-      now,
-    ],
-  );
+  try {
+    await pool.query(
+      `insert into task_schedules(
+         id, name, enabled, category_id, account_mode, category_ids, account_ids, excluded_account_ids,
+         target_worker_id, platform_mode, platform_ids,
+         task_limit, priority, timezone, cadence_type, cadence_config,
+         window_mode, window_config, next_run_at_ms, last_triggered_at_ms,
+         last_run_date, last_task_count, last_error, created_ts_ms, updated_ts_ms
+       ) values (
+         $1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb,
+         $9, $10, $11::jsonb,
+         $12, $13, $14, $15, $16::jsonb,
+         $17, $18::jsonb, $19, null,
+         null, 0, null, $20, $20
+       )`,
+      [
+        id,
+        data.name,
+        data.enabled,
+        data.primaryCategoryId,
+        data.accountMode,
+        JSON.stringify(data.categoryIds),
+        JSON.stringify(data.accountIds),
+        JSON.stringify(data.excludedAccountIds),
+        data.targetWorkerId,
+        data.platformMode,
+        JSON.stringify(data.platformIds),
+        data.taskLimit,
+        data.priority,
+        data.rule.timezone,
+        data.rule.cadenceType,
+        JSON.stringify(data.rule.cadenceConfig),
+        data.rule.windowMode,
+        JSON.stringify(data.rule.windowConfig),
+        nextRunAtMs,
+        now,
+      ],
+    );
+  } catch (error) {
+    wrapScheduleMigrationError(error);
+  }
 
   const created = await fetchScheduleById(pool, id);
   if (!created) throw new Error("创建周期计划失败");
@@ -328,42 +704,56 @@ export async function updateSchedule(pool: Pool, id: string, body: Json): Promis
       )
     : null;
 
-  await pool.query(
-    `update task_schedules
-        set name = $2,
-            enabled = $3,
-            category_id = $4,
-            platform_mode = $5,
-            platform_ids = $6::jsonb,
-            task_limit = $7,
-            priority = $8,
-            timezone = $9,
-            cadence_type = $10,
-            cadence_config = $11::jsonb,
-            window_mode = $12,
-            window_config = $13::jsonb,
-            next_run_at_ms = $14,
-            last_error = null,
-            updated_ts_ms = $15
-      where id = $1`,
-    [
-      id,
-      data.name,
-      data.enabled,
-      data.category.id,
-      data.platformMode,
-      JSON.stringify(data.platformIds),
-      data.taskLimit,
-      data.priority,
-      data.rule.timezone,
-      data.rule.cadenceType,
-      JSON.stringify(data.rule.cadenceConfig),
-      data.rule.windowMode,
-      JSON.stringify(data.rule.windowConfig),
-      nextRunAtMs,
-      now,
-    ],
-  );
+  try {
+    await pool.query(
+      `update task_schedules
+          set name = $2,
+              enabled = $3,
+              category_id = $4,
+              account_mode = $5,
+              category_ids = $6::jsonb,
+              account_ids = $7::jsonb,
+              excluded_account_ids = $8::jsonb,
+              target_worker_id = $9,
+              platform_mode = $10,
+              platform_ids = $11::jsonb,
+              task_limit = $12,
+              priority = $13,
+              timezone = $14,
+              cadence_type = $15,
+              cadence_config = $16::jsonb,
+              window_mode = $17,
+              window_config = $18::jsonb,
+              next_run_at_ms = $19,
+              last_error = null,
+              updated_ts_ms = $20
+        where id = $1`,
+      [
+        id,
+        data.name,
+        data.enabled,
+        data.primaryCategoryId,
+        data.accountMode,
+        JSON.stringify(data.categoryIds),
+        JSON.stringify(data.accountIds),
+        JSON.stringify(data.excludedAccountIds),
+        data.targetWorkerId,
+        data.platformMode,
+        JSON.stringify(data.platformIds),
+        data.taskLimit,
+        data.priority,
+        data.rule.timezone,
+        data.rule.cadenceType,
+        JSON.stringify(data.rule.cadenceConfig),
+        data.rule.windowMode,
+        JSON.stringify(data.rule.windowConfig),
+        nextRunAtMs,
+        now,
+      ],
+    );
+  } catch (error) {
+    wrapScheduleMigrationError(error);
+  }
 
   return fetchScheduleById(pool, id);
 }
@@ -507,6 +897,10 @@ async function loadPrimaryTasksForSchedule(
                       where m.account_id = a.id and m.category_id = t.category_id
                    ))
                    or (t.category_id is null and (t.account_type is null or a.account_type = t.account_type))
+                 )
+                 and (
+                   coalesce(jsonb_typeof(t.params->'accountIds'), '') <> 'array'
+                   or a.id in (select jsonb_array_elements_text(t.params->'accountIds'))
                  )
             ) as planned_accounts
        from scrape_tasks t
@@ -897,7 +1291,13 @@ export async function exportScheduleData(
   const raResult = await pool.query(
     `select ra.run_id, ra.account_id, ra.status, ra.error_message,
             r.started_ts_ms as run_started_ts_ms,
-            a.handle, a.display_name, a.profile_url,
+            a.handle, a.display_name, a.profile_url, a.account_type as account_legacy_type,
+            coalesce((
+              select array_agg(c.name order by case when c.name = '总部' then 0 else 1 end, c.name)
+                from account_category_members m
+                join account_categories c on c.id = m.category_id
+               where m.account_id = a.id and c.active
+            ), array[]::text[]) as account_types,
             p.code as platform_code, p.name as platform_name,
             am.followers_count, am.following_count, am.posts_count,
             am.content_count_in_window, am.captured_ts_ms
@@ -947,7 +1347,7 @@ export async function exportScheduleData(
       : (Number(task.params?.windowEndTsMs) || null);
     const windowSince = iso(windowSinceMs);
     const windowUntil = iso(windowUntilMs);
-    const accountType = String(task.account_type || schedule.accountType || "");
+    const fallbackAccountType = String(task.account_type || schedule.accountType || "");
 
     const taskRunIds: string[] = [];
     if (task.run_id) taskRunIds.push(task.run_id);
@@ -968,6 +1368,10 @@ export async function exportScheduleData(
 
     for (const [accountId, latest] of latestByAccount.entries()) {
       const winner = latestSuccessByAccount.get(accountId) || latest;
+      const winnerTypes = Array.isArray(winner.account_types) && winner.account_types.length
+        ? winner.account_types.join("、")
+        : String(winner.account_legacy_type || "");
+      const accountType = fallbackAccountType || winnerTypes || String(schedule.scopeSummary || "");
       if (latestSuccessByAccount.has(accountId)) {
         authoritativeRunIds.add(winner.run_id);
         authoritativeRunAccountMap.set(`${winner.run_id}:${accountId}`, {

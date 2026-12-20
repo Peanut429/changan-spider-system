@@ -43,12 +43,61 @@ function mapTask(row: any): ScrapeTask {
   };
 }
 
+export type WorkerQueue = "all" | "hourly" | "standard" | "assigned";
+
+export function parseWorkerQueue(raw?: string | null): WorkerQueue {
+  const value = String(raw ?? "").trim().toLowerCase();
+  if (!value || value === "all") return "all";
+  if (value === "hourly") return "hourly";
+  if (value === "standard") return "standard";
+  if (value === "assigned") return "assigned";
+  throw new Error(`--queue / WORKER_QUEUE 无效：${raw}（可选值：all | hourly | standard | assigned）`);
+}
+
+export function describeWorkerQueue(queue: WorkerQueue): string {
+  if (queue === "hourly") return "领取指派给本节点的任务 + 未指派的小时级高频任务";
+  if (queue === "standard") return "领取指派给本节点的任务 + 未指派的低频/手动任务";
+  if (queue === "assigned") return "专机模式：仅领取明确指派给本节点的任务";
+  return "领取指派给本节点的任务 + 全部未指派任务";
+}
+
+export type ClaimNextTaskOptions = {
+  nowMs?: number;
+  leaseMs?: number;
+  queue?: WorkerQueue;
+  nodeId?: string;
+};
+
 export async function claimNextTask(
   handle: DbHandle,
   workerId: string,
-  nowMs = Date.now(),
-  leaseMs = 60 * 60 * 1000,
+  nowMsOrOptions: number | ClaimNextTaskOptions = Date.now(),
+  leaseMsArg = 60 * 60 * 1000,
 ): Promise<ScrapeTask | null> {
+  const opts: ClaimNextTaskOptions = typeof nowMsOrOptions === "number"
+    ? { nowMs: nowMsOrOptions, leaseMs: leaseMsArg, queue: "all" }
+    : nowMsOrOptions;
+  const nowMs = opts.nowMs ?? Date.now();
+  const leaseMs = opts.leaseMs ?? 60 * 60 * 1000;
+  const queue = opts.queue ?? "all";
+  const nodeId = String(opts.nodeId ?? "").trim();
+
+  const unassignedCondition =
+    queue === "hourly"
+      ? `coalesce(t.params->>'scheduleCadence', parent.params->>'scheduleCadence', '') = 'hourly'`
+      : queue === "standard"
+        ? `coalesce(t.params->>'scheduleCadence', parent.params->>'scheduleCadence', '') <> 'hourly'`
+        : queue === "assigned"
+          ? `false`
+          : `true`;
+
+  const targetExpr = `coalesce(t.params->>'targetWorkerId', parent.params->>'targetWorkerId', '')`;
+  const routingFilter = nodeId
+    ? `and (${targetExpr} = $2 or (${targetExpr} = '' and ${unassignedCondition}))`
+    : `and (${targetExpr} = '' and ${unassignedCondition})`;
+
+  const queryParams = nodeId ? [nowMs, nodeId] : [nowMs];
+
   const client: PoolClient = await handle.pool.connect();
   try {
     await client.query("begin");
@@ -57,12 +106,14 @@ export async function claimNextTask(
          from scrape_tasks t
          join platforms p on p.id = t.platform_id
          left join account_categories c on c.id = t.category_id
+         left join scrape_tasks parent on parent.id = t.params->>'parentTaskId'
         where t.status = 'pending'
           and t.scheduled_at_ms <= $1
+          ${routingFilter}
         order by t.priority asc, t.scheduled_at_ms asc, t.created_ts_ms asc
         for update of t skip locked
         limit 1`,
-      [nowMs],
+      queryParams,
     );
     if (!selected.rows.length) {
       await client.query("commit");
@@ -115,6 +166,13 @@ export async function resolveTaskAccounts(handle: DbHandle, task: ScrapeTask): P
     // Legacy tasks only have the single account_type string.
     values.push(task.accountType);
     conditions.push(`a.account_type = $${values.length}`);
+  }
+  const accountIds = Array.isArray(task.params?.accountIds)
+    ? task.params.accountIds.map((value: unknown) => String(value)).filter(Boolean)
+    : [];
+  if (accountIds.length) {
+    values.push(accountIds);
+    conditions.push(`a.id = any($${values.length}::text[])`);
   }
   const result = await handle.pool.query(
     `select a.id, a.handle, a.profile_url
