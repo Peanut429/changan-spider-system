@@ -1,6 +1,20 @@
 import { assertPublishTime } from "../publish-time.ts";
 import { dateRangePosition, nowInDisplayTimeZone } from "../../core/time.ts";
 import { pageFetch } from "../../core/page-http.ts";
+import { FatalPlatformError } from "../errors.ts";
+import {
+  createFacebookApiClient,
+  FacebookApiError,
+  fetchFacebookPagePostsPage,
+  fetchFacebookPageProfile,
+  fetchFacebookPostDetail,
+  normalizeFacebookApiPost,
+  normalizeFacebookApiProfile,
+  normalizeFacebookContentUrl,
+  resolveFacebookDataSource,
+  resolveFacebookPageQuery,
+} from "./api.ts";
+import type { FacebookApiClient, FacebookDataSource, FacebookPageQuery } from "./api.ts";
 import { extractFacebookUfiTexts } from "./ufi.ts";
 import type { AccountContext, AccountScrapeResult, PlatformScraper } from "../types.ts";
 
@@ -30,19 +44,6 @@ function firstMatch(text, patterns) {
     if (match) return match[1] || "";
   }
   return "";
-}
-
-function normalizeFacebookContentUrl(href) {
-  try {
-    const url = new URL(href, "https://www.facebook.com");
-    if (!/(^|\.)facebook\.com$/i.test(url.hostname)) return "";
-    if (/\/photo(\.php)?\/?$/i.test(url.pathname) && url.searchParams.get("fbid")) {
-      return `${url.origin}${url.pathname}?fbid=${url.searchParams.get("fbid")}`;
-    }
-    return `${url.origin}${url.pathname}`;
-  } catch {
-    return "";
-  }
 }
 
 function normalizeProfileUrl(href) {
@@ -443,14 +444,190 @@ async function scrapeFacebookAccount(page, accountRow, template, args) {
   };
 }
 
-export function createFacebookScraper(): PlatformScraper {
+async function scrapeFacebookViaApi(
+  client: FacebookApiClient,
+  source: { account: string; link: string; externalAccountId?: string | null; [key: string]: any },
+  args: FacebookArgs,
+): Promise<AccountScrapeResult> {
+  const initialQuery = resolveFacebookPageQuery(source);
+  console.log(`[api] ${source.account} 开始抓取（${initialQuery.param}=${initialQuery.value}）`);
+
+  const profileRes = await fetchFacebookPageProfile(client, initialQuery);
+  const resolvedPageId = String(profileRes.item?.id || "").trim();
+  const profileName = String(profileRes.item?.name || source.account).trim();
+  const profileFollowers = profileRes.item?.metrics?.followers ?? "-";
+  console.log(
+    `[api] ${source.account} 主页资料已获取：${profileName}（id=${resolvedPageId || "-"}，粉丝=${profileFollowers}，request_id=${profileRes.requestId || "-"}）`,
+  );
+
+  // 主页帖子列表按数字 ID 查询比按 username 更快（DataXAPI 文档建议）。
+  const postsQuery: FacebookPageQuery = /^\d+$/.test(resolvedPageId)
+    ? { param: "id", value: resolvedPageId }
+    : initialQuery;
+
+  type InWindowEntry = {
+    listItem: Record<string, any>;
+    row: Record<string, any>;
+    listRequestId: string;
+  };
+
+  const inWindow = new Map<string, InWindowEntry>();
+  const seenKeys = new Set<string>();
+  let cursor: string | null = null;
+  let pageCount = 0;
+  let totalFetched = 0;
+  let consecutiveBefore = 0;
+  let emptyPages = 0;
+  let stopReason = "";
+  const maxPages = args.limitPages > 0 ? args.limitPages : DEFAULT_MAX_PAGES;
+
+  while (true) {
+    if (pageCount >= maxPages) {
+      stopReason = `达到最大翻页上限 ${maxPages}`;
+      break;
+    }
+
+    const page = await fetchFacebookPagePostsPage(client, { query: postsQuery, cursor });
+    pageCount += 1;
+    totalFetched += page.items.length;
+
+    let pageFresh = 0;
+    for (const item of page.items) {
+      const row = normalizeFacebookApiPost(item, source.account, {
+        listRequestId: page.requestId,
+      });
+      if (!row) continue;
+
+      const key = row.postId || row.url;
+      const isDuplicate = seenKeys.has(key);
+      seenKeys.add(key);
+      if (!isDuplicate) pageFresh += 1;
+
+      const position = dateRangePosition(row.publishTime, args);
+      if (position === "inside") {
+        consecutiveBefore = 0;
+        if (!inWindow.has(key)) {
+          inWindow.set(key, { listItem: item, row, listRequestId: page.requestId });
+        }
+      } else if (position === "after") {
+        consecutiveBefore = 0;
+      } else if (position === "before" && !row.isPinned && !isDuplicate) {
+        consecutiveBefore += 1;
+      }
+    }
+
+    if (page.items.length === 0 || pageFresh === 0) {
+      emptyPages += 1;
+    } else {
+      emptyPages = 0;
+    }
+
+    console.log(
+      `[api] ${source.account} 第 ${pageCount} 页：本页 ${page.items.length} 条（新增 ${pageFresh} 条），窗口内累计 ${inWindow.size} 条，连续早于窗口 ${consecutiveBefore} 条`,
+    );
+
+    if (args.maxContents && inWindow.size >= args.maxContents) {
+      stopReason = `达到内容上限 ${args.maxContents}`;
+      break;
+    }
+    if (args.sinceTime != null && consecutiveBefore >= STOP_AFTER_BEFORE_RANGE) {
+      stopReason = `连续 ${consecutiveBefore} 条早于窗口起点`;
+      break;
+    }
+    if (emptyPages >= STOP_AFTER_EMPTY_PAGES) {
+      stopReason = `连续 ${emptyPages} 页无新帖子`;
+      break;
+    }
+    if (!page.page.hasMore || !page.page.nextCursor || page.page.nextCursor === cursor) {
+      stopReason = "已到最后一页";
+      break;
+    }
+    cursor = page.page.nextCursor;
+  }
+
+  const targetEntries = args.maxContents > 0
+    ? [...inWindow.values()].slice(0, args.maxContents)
+    : [...inWindow.values()];
+
+  const contentRows: Record<string, any>[] = [];
+  let detailFetched = 0;
+  let detailFailed = 0;
+
+  for (const entry of targetEntries) {
+    const detailUrl = entry.row.rawPostUrl || entry.row.url;
+    try {
+      const detailRes = await fetchFacebookPostDetail(client, detailUrl);
+      detailFetched += 1;
+      const mergedRow = normalizeFacebookApiPost(entry.listItem, source.account, {
+        detailItem: detailRes.item,
+        detailRequestId: detailRes.requestId,
+        detailFetchedAt: detailRes.fetchedAt,
+        listRequestId: entry.listRequestId,
+      });
+      contentRows.push(mergedRow || entry.row);
+    } catch (error: any) {
+      if (error instanceof FacebookApiError && error.fatal) {
+        throw error;
+      }
+      detailFailed += 1;
+      const reason = error?.message || String(error);
+      console.warn(`[api] ${source.account} 帖子详情获取失败（保留列表字段，缺分享/播放数）${detailUrl}：${reason}`);
+      contentRows.push({
+        ...entry.row,
+        dataxDetailError: reason,
+      });
+    }
+  }
+
+  const accountRow = normalizeFacebookApiProfile(profileRes.item, source, {
+    requestId: profileRes.requestId,
+    fetchedAt: profileRes.fetchedAt,
+    pages: pageCount,
+    fetched: totalFetched,
+    detailFetched,
+    detailFailed,
+  });
+
+  console.log(
+    `[api] ${source.account}: pages=${pageCount} contents=${contentRows.length} detail=${detailFetched}/${targetEntries.length}`
+    + `${detailFailed ? ` (detailFailed=${detailFailed})` : ""}${stopReason ? ` (${stopReason})` : ""}`,
+  );
+  return { accountRow, contentRows };
+}
+
+export type FacebookScraperOptions = {
+  source?: FacebookDataSource;
+  apiClient?: FacebookApiClient;
+  maxPages?: number;
+};
+
+export function createFacebookScraper(options: FacebookScraperOptions = {}): PlatformScraper {
+  const dataSource = resolveFacebookDataSource({
+    source: options.source,
+    hasApiClient: Boolean(options.apiClient),
+  });
+  const apiPreferred = dataSource === "api";
+
+  let apiClient: FacebookApiClient | null = options.apiClient ?? null;
   let template: any = null;
 
   return {
     code: "facebook",
     name: "Facebook",
+    requiresBrowser: !apiPreferred,
 
     async prepare(ctx) {
+      if (apiPreferred) {
+        if (!apiClient) {
+          apiClient = await createFacebookApiClient({ workspace: process.cwd() });
+        }
+        if (!apiClient.enabled) {
+          throw new FatalPlatformError("Facebook API 未启用：缺少 DATAXAPI_API_KEY");
+        }
+        console.log("已启用 Facebook 数据源：DataXAPI（不需要浏览器）");
+        return;
+      }
+
       if (!ctx.accounts?.length) throw new Error("Facebook 缺少账号，无法 bootstrap");
       console.log("正在捕获 Facebook feed 请求模板...");
       const boot = await bootstrap(ctx.page, ctx.accounts[0].link);
@@ -459,9 +636,8 @@ export function createFacebookScraper(): PlatformScraper {
     },
 
     async scrapeAccount(ctx: AccountContext): Promise<AccountScrapeResult> {
-      if (!template) throw new Error("Facebook feed 请求模板未初始化");
       const source = ctx.account;
-      const maxPagesEnv = Number(process.env.FACEBOOK_MAX_PAGES || DEFAULT_MAX_PAGES);
+      const maxPagesEnv = Number(options.maxPages ?? process.env.FACEBOOK_MAX_PAGES ?? DEFAULT_MAX_PAGES);
       const args: FacebookArgs = {
         sinceTime: ctx.sinceTsMs,
         untilTime: ctx.untilTsMs,
@@ -469,6 +645,20 @@ export function createFacebookScraper(): PlatformScraper {
         limitPages: Number.isFinite(maxPagesEnv) && maxPagesEnv > 0 ? maxPagesEnv : DEFAULT_MAX_PAGES,
         maxContents: ctx.limit,
       };
+
+      if (apiPreferred) {
+        if (!apiClient) throw new Error("Facebook API client 未初始化");
+        try {
+          return await scrapeFacebookViaApi(apiClient, source, args);
+        } catch (error: any) {
+          if (error instanceof FacebookApiError && error.fatal) {
+            throw new FatalPlatformError(`Facebook API 抓取已停止：${error.message}`);
+          }
+          throw error;
+        }
+      }
+
+      if (!template) throw new Error("Facebook feed 请求模板未初始化");
 
       console.log(`[http] ${source.account} 开始抓取`);
       const result = await scrapeFacebookAccount(ctx.page, source, template, args);
