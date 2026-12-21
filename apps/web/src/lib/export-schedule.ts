@@ -1,4 +1,4 @@
-import { exportAccountName, exportNumber, exportText, formatExportDateTime } from './export-format'
+import { exportNumber, exportText, formatExportDateTime } from './export-format'
 import type { ScheduleExportResponse } from './types'
 
 function accountStatusText(status: string): string {
@@ -25,18 +25,19 @@ export async function downloadScheduleExcel(data: ScheduleExportResponse) {
 
   const accountHeaders = isSummary
     ? [
-        '抓取轮次', '触发方式', '平台', '账号', '主页链接', '账号类型',
+        '抓取轮次', '触发方式', '平台', '账号', 'Handle', '主页链接', '账号类型',
         '状态', '粉丝数', '关注数', '总帖子数', '窗口内帖子数', '采集时间', '错误信息',
       ]
     : [
-        '平台', '账号', '主页链接', '账号类型',
+        '平台', '账号', 'Handle', '主页链接', '账号类型',
         '状态', '粉丝数', '关注数', '总帖子数', '窗口内帖子数', '采集时间', '错误信息',
       ]
 
   const accountRows = data.accounts.map((row) => {
     const base = [
       exportText(row.platformCode),
-      exportAccountName(row.displayName, row.handle),
+      exportText(row.displayName).trim(),
+      exportText(row.handle).trim(),
       exportText(row.profileUrl),
       exportText(row.accountType),
       exportText(accountStatusText(row.status)),
@@ -55,29 +56,30 @@ export async function downloadScheduleExcel(data: ScheduleExportResponse) {
   const accountSheet = XLSX.utils.aoa_to_sheet([accountHeaders, ...accountRows])
   accountSheet['!cols'] = isSummary
     ? [
-        { wch: 18 }, { wch: 8 }, { wch: 12 }, { wch: 26 }, { wch: 46 }, { wch: 14 },
+        { wch: 18 }, { wch: 8 }, { wch: 12 }, { wch: 24 }, { wch: 24 }, { wch: 46 }, { wch: 14 },
         { wch: 10 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 20 }, { wch: 30 },
       ]
     : [
-        { wch: 12 }, { wch: 26 }, { wch: 46 }, { wch: 14 },
+        { wch: 12 }, { wch: 24 }, { wch: 24 }, { wch: 46 }, { wch: 14 },
         { wch: 10 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 20 }, { wch: 30 },
       ]
   XLSX.utils.book_append_sheet(workbook, accountSheet, '账号数据')
 
   const postHeaders = isSummary
     ? [
-        '抓取轮次', '平台', '账号', '内容类型', '标题', '摘要', '链接', '发布时间',
+        '抓取轮次', '平台', '账号', 'Handle', '内容类型', '标题', '摘要', '链接', '发布时间',
         '播放数', '阅读数', '曝光数', '点赞数', '评论数', '转发数', '收藏数', '采集时间',
       ]
     : [
-        '平台', '账号', '内容类型', '标题', '摘要', '链接', '发布时间',
+        '平台', '账号', 'Handle', '内容类型', '标题', '摘要', '链接', '发布时间',
         '播放数', '阅读数', '曝光数', '点赞数', '评论数', '转发数', '收藏数', '采集时间',
       ]
 
   const postRows = data.contents.map((row) => {
     const base = [
       exportText(row.platformCode),
-      exportAccountName(row.accountDisplayName, row.accountHandle),
+      exportText(row.accountDisplayName).trim(),
+      exportText(row.accountHandle).trim(),
       exportText(row.contentType),
       exportText(row.title),
       exportText(row.summary),
@@ -98,11 +100,11 @@ export async function downloadScheduleExcel(data: ScheduleExportResponse) {
   const postSheet = XLSX.utils.aoa_to_sheet([postHeaders, ...postRows])
   postSheet['!cols'] = isSummary
     ? [
-        { wch: 18 }, { wch: 12 }, { wch: 24 }, { wch: 12 }, { wch: 34 }, { wch: 56 }, { wch: 52 },
+        { wch: 18 }, { wch: 12 }, { wch: 24 }, { wch: 24 }, { wch: 12 }, { wch: 34 }, { wch: 56 }, { wch: 52 },
         { wch: 20 }, { wch: 11 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 20 },
       ]
     : [
-        { wch: 12 }, { wch: 24 }, { wch: 12 }, { wch: 34 }, { wch: 56 }, { wch: 52 },
+        { wch: 12 }, { wch: 24 }, { wch: 24 }, { wch: 12 }, { wch: 34 }, { wch: 56 }, { wch: 52 },
         { wch: 20 }, { wch: 11 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 20 },
       ]
   XLSX.utils.book_append_sheet(workbook, postSheet, '帖子数据')

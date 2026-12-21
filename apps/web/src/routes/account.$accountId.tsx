@@ -211,7 +211,8 @@ function AccountDetailPage() {
       const accountName = exportAccountName(data.account.displayName, data.account.handle)
       await downloadCommentsExcel({
         platformName: data.account.platformName,
-        accountHandle: accountName,
+        accountDisplayName: data.account.displayName,
+        accountHandle: data.account.handle,
         rows: comments.comments.map((comment) => ({
           postTitle: comment.postTitle,
           postUrl: comment.postUrl,

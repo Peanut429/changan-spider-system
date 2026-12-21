@@ -65,7 +65,7 @@ export function exportText(value: unknown): string {
   return String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
 }
 
-/** 导出用的账号名称：优先显示名称（displayName），为空时再兜底 handle。 */
+/** 导出文件名用的账号名称：优先显示名称（displayName），为空时再兜底 handle。 */
 export function exportAccountName(
   displayName: string | null | undefined,
   handle?: string | null,
