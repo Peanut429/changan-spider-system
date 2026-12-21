@@ -25,6 +25,8 @@ export type PlatformContext = {
   accounts?: SourceAccount[];
   logger: Logger;
   page: any;
+  /** 按需懒启动浏览器并返回复用页面（用于默认 HTTP、仅降级时才用浏览器的平台）。 */
+  ensureBrowserPage?: () => Promise<any>;
   browserOptions: BrowserOptions;
 };
 
