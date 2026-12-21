@@ -155,7 +155,7 @@ test("buildPersonalPaginationBody 同步设置 clientArguments 与 paginationReq
 });
 
 test("纯个人号任务 + 无动态个人号（changan-el-salvador）：prepare 不报错，按 0 条入库且保留粉丝数", async () => {
-  const scraper = createLinkedInScraper({ paginationMinDelayMs: 0, paginationMaxDelayMs: 0, retryDelayMs: 0 });
+  const scraper = createLinkedInScraper({ source: "browser", paginationMinDelayMs: 0, paginationMaxDelayMs: 0, retryDelayMs: 0 });
   const { page, gotoCalls } = createMockPersonalPage({
     onFetch: ({ url, method }) => {
       if (method !== "POST") {
@@ -194,7 +194,7 @@ test("纯个人号任务 + 无动态个人号（changan-el-salvador）：prepare
 });
 
 test("活跃个人号多页翻页抓取：按时间窗口过滤并解析正文与互动数", async () => {
-  const scraper = createLinkedInScraper({ paginationMinDelayMs: 0, paginationMaxDelayMs: 0, retryDelayMs: 0 });
+  const scraper = createLinkedInScraper({ source: "browser", paginationMinDelayMs: 0, paginationMaxDelayMs: 0, retryDelayMs: 0 });
   const p1 = activityIdForIso("2026-12-08T10:00:00.000Z");
   const p2 = activityIdForIso("2026-12-05T10:00:00.000Z");
   const p3Old = activityIdForIso("2026-11-20T10:00:00.000Z");
@@ -264,7 +264,7 @@ test("活跃个人号多页翻页抓取：按时间窗口过滤并解析正文�
 });
 
 test("不存在的个人号链接：不会误判为 0 条，而是报链接无效错误", async () => {
-  const scraper = createLinkedInScraper({ paginationMinDelayMs: 0, paginationMaxDelayMs: 0, retryDelayMs: 0 });
+  const scraper = createLinkedInScraper({ source: "browser", paginationMinDelayMs: 0, paginationMaxDelayMs: 0, retryDelayMs: 0 });
   const { page } = createMockPersonalPage({
     startUrl: "https://www.linkedin.com/feed/",
     onFetch: () => ({
@@ -286,7 +286,7 @@ test("不存在的个人号链接：不会误判为 0 条，而是报链接无�
 });
 
 test("缺少 JSESSIONID 登录态时个人号抛出 FatalPlatformError 终止平台", async () => {
-  const scraper = createLinkedInScraper({ paginationMinDelayMs: 0, paginationMaxDelayMs: 0, retryDelayMs: 0 });
+  const scraper = createLinkedInScraper({ source: "browser", paginationMinDelayMs: 0, paginationMaxDelayMs: 0, retryDelayMs: 0 });
   const { page } = createMockPersonalPage({
     startUrl: "https://www.linkedin.com/feed/",
     cookie: "",

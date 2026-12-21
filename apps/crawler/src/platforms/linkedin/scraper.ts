@@ -1,8 +1,23 @@
 import { assertPublishTime } from "../publish-time.ts";
 import { dateRangePosition } from "../../core/time.ts";
 import { activityIdsFromRsc, parseRscFeed } from "./rsc-parser.ts";
+import type { RscPost } from "./rsc-parser.ts";
 import { pageFetch } from "../../core/page-http.ts";
 import { FatalPlatformError } from "../errors.ts";
+import {
+  canonicalLinkedInCompanyUrl,
+  canonicalLinkedInPersonalUrl,
+  createLinkedInApiClient,
+  fetchLinkedInCompanyPostsPage,
+  fetchLinkedInCompanyProfile,
+  fetchLinkedInUserPosts,
+  fetchLinkedInUserProfile,
+  LINKEDIN_API_PAGE_SIZE,
+  LinkedInApiError,
+  normalizeLinkedInApiPost,
+  normalizeLinkedInProfile,
+} from "./api.ts";
+import type { LinkedInApiClient } from "./api.ts";
 import type { AccountContext, AccountScrapeResult, PlatformScraper } from "../types.ts";
 
 type LinkedInArgs = {
@@ -1009,21 +1024,191 @@ async function scrapePersonalAccountWithRetry(
   throw lastError;
 }
 
+// ── TikHub API 抓取（公司主页 / 个人主页） ──
+
+function countInsideWindow(posts: RscPost[], args: LinkedInArgs): number {
+  let count = 0;
+  for (const post of posts) {
+    if (post.publishIso && dateRangePosition(post.publishIso, args) === "inside") {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+async function scrapeCompanyViaApi(
+  client: LinkedInApiClient,
+  source: { account: string; link: string; [key: string]: any },
+  target: Extract<LinkedInTarget, { kind: "company" }>,
+  args: LinkedInArgs,
+  maxPages: number,
+): Promise<AccountScrapeResult> {
+  const companyUrl = canonicalLinkedInCompanyUrl(target.slug);
+  console.log(`正在通过 TikHub API 抓取 LinkedIn 公司账号：${source.account} ${companyUrl}`);
+
+  const profileRes = await fetchLinkedInCompanyProfile(client, companyUrl);
+  const profileName = String(profileRes.raw.name || source.account).trim();
+  const profileFollowers = profileRes.raw.followers ?? "-";
+  console.log(
+    `LinkedIn 公司资料已获取：${profileName}（company_id=${profileRes.raw.company_id || "-"}，关注者=${profileFollowers}，request_id=${profileRes.requestId || "-"}）`,
+  );
+
+  const posts: RscPost[] = [];
+  const seen = new Set<string>();
+  let start = 0;
+  let pages = 0;
+  let emptyStreak = 0;
+  let consecutiveBeforeSince = 0;
+
+  for (let pageNo = 1; pageNo <= maxPages; pageNo++) {
+    const page = await fetchLinkedInCompanyPostsPage(client, {
+      url: companyUrl,
+      start,
+      sortBy: "recent",
+    });
+    pages += 1;
+
+    if (!page.items.length) {
+      console.log(`第 ${pageNo} 页：start=${start} 返回 0 条（has_more=${page.paging.hasMore}），停止翻页。`);
+      break;
+    }
+
+    let added = 0;
+    let pageOldestMs = Infinity;
+    let pageNewestMs = -Infinity;
+
+    for (const rawItem of page.items) {
+      const post = normalizeLinkedInApiPost(rawItem);
+      if (!post) continue;
+
+      const publishMs = Date.parse(post.publishIso);
+      if (Number.isFinite(publishMs)) {
+        pageOldestMs = Math.min(pageOldestMs, publishMs);
+        pageNewestMs = Math.max(pageNewestMs, publishMs);
+        if (args.sinceTime != null) {
+          if (publishMs < args.sinceTime) consecutiveBeforeSince += 1;
+          else consecutiveBeforeSince = 0;
+        }
+      }
+
+      if (seen.has(post.activityId)) continue;
+      seen.add(post.activityId);
+      posts.push(post);
+      added += 1;
+    }
+
+    console.log(
+      `第 ${pageNo} 页：start=${start} 返回 ${page.items.length} 条，新增 ${added} 条，累计 ${posts.length} 条，`
+      + `最早 ${Number.isFinite(pageOldestMs) ? new Date(pageOldestMs).toISOString() : "无"}，`
+      + `has_more=${page.paging.hasMore}`,
+    );
+
+    if (
+      args.sinceTime != null
+      && (consecutiveBeforeSince >= 2 || (pageNewestMs !== -Infinity && pageNewestMs < args.sinceTime))
+    ) {
+      console.log(`已到窗口起点（早于 ${new Date(args.sinceTime).toISOString()}），停止翻页。`);
+      break;
+    }
+    if (args.limit > 0 && countInsideWindow(posts, args) >= args.limit) {
+      console.log(`窗口内帖子已达到 --limit ${args.limit}，停止翻页。`);
+      break;
+    }
+    if (page.paging.hasMore === false) {
+      console.log("接口返回 has_more=false，停止翻页。");
+      break;
+    }
+
+    if (added === 0) emptyStreak += 1;
+    else emptyStreak = 0;
+    if (emptyStreak >= 2) {
+      console.log("连续两页没有新内容，停止翻页。");
+      break;
+    }
+
+    const step = page.paging.count > 0 ? page.paging.count : LINKEDIN_API_PAGE_SIZE;
+    start += step;
+  }
+
+  const contentRows = toContentRows(posts, source, args);
+  const accountRow = normalizeLinkedInProfile(profileRes.raw, source, companyUrl, {
+    requestId: profileRes.requestId,
+    pages,
+    fetched: posts.length,
+    accountKind: "company",
+  });
+  console.log(`账号 ${source.account} TikHub API 完成：翻页 ${pages} 页，发现 ${posts.length} 条帖子，周期内保留 ${contentRows.length} 条。`);
+  return { accountRow, contentRows };
+}
+
+async function scrapePersonalViaApi(
+  client: LinkedInApiClient,
+  source: { account: string; link: string; [key: string]: any },
+  target: Extract<LinkedInTarget, { kind: "personal" }>,
+  args: LinkedInArgs,
+): Promise<AccountScrapeResult> {
+  const personalUrl = canonicalLinkedInPersonalUrl(target.slug);
+  console.log(`正在通过 TikHub API 抓取 LinkedIn 个人账号：${source.account} ${personalUrl}`);
+
+  const profileRes = await fetchLinkedInUserProfile(client, personalUrl);
+  const profileName = String(profileRes.raw.name || source.account).trim();
+  const profileFollowers = profileRes.raw.followers ?? "-";
+  console.log(
+    `LinkedIn 个人资料已获取：${profileName}（关注者=${profileFollowers}，request_id=${profileRes.requestId || "-"}）`,
+  );
+
+  // TikHub get_user_posts 不支持翻页，固定返回最近 20 条，只请求 1 次。
+  const page = await fetchLinkedInUserPosts(client, { url: personalUrl, type: "posts" });
+  const posts: RscPost[] = [];
+  const seen = new Set<string>();
+  for (const rawItem of page.items) {
+    const post = normalizeLinkedInApiPost(rawItem);
+    if (!post || seen.has(post.activityId)) continue;
+    seen.add(post.activityId);
+    posts.push(post);
+  }
+
+  const contentRows = toContentRows(posts, source, args);
+  const accountRow = normalizeLinkedInProfile(profileRes.raw, source, personalUrl, {
+    requestId: profileRes.requestId,
+    pages: 1,
+    fetched: posts.length,
+    accountKind: "personal",
+  });
+  console.log(
+    `个人账号 ${source.account} TikHub API 完成：发现 ${posts.length} 条帖子（接口固定最多返回最近 20 条），周期内保留 ${contentRows.length} 条。`,
+  );
+  return { accountRow, contentRows };
+}
+
 // ── main ──
 
 
 export type LinkedInScraperOptions = {
+  source?: "api" | "browser";
+  apiClient?: LinkedInApiClient;
   paginationMinDelayMs?: number;
   paginationMaxDelayMs?: number;
   retryDelayMs?: number;
+  maxPages?: number;
 };
 
 export function createLinkedInScraper(options: LinkedInScraperOptions = {}): PlatformScraper {
+  // 默认：有 TIKHUB_API_KEY 就走 TikHub Web V2 API；LINKEDIN_SOURCE=browser 可强制回浏览器抓取。
+  const apiPreferred = options.source === "api"
+    || Boolean(options.apiClient)
+    || (options.source !== "browser" && (
+      process.env.LINKEDIN_SOURCE === "api"
+      || (process.env.LINKEDIN_SOURCE !== "browser" && Boolean(process.env.TIKHUB_API_KEY))
+    ));
+
   const timing = {
     minDelayMs: options.paginationMinDelayMs ?? PAGINATION_MIN_DELAY_MS,
     maxDelayMs: options.paginationMaxDelayMs ?? PAGINATION_MAX_DELAY_MS,
     retryDelayMs: options.retryDelayMs ?? RETRY_DELAY_MS,
   };
+  const maxPages = options.maxPages ?? PAGINATION_MAX_PAGES;
+  let apiClient: LinkedInApiClient | null = options.apiClient ?? null;
   let template: any = null;
   let templateAccount: string | null = null;
   // prepare 阶段已经确认“没有动态”的公司：抓取时直接记 0 条，不打开公司页、不走分页接口。
@@ -1032,8 +1217,20 @@ export function createLinkedInScraper(options: LinkedInScraperOptions = {}): Pla
   return {
     code: "linkedin",
     name: "LinkedIn",
+    requiresBrowser: !apiPreferred,
 
     async prepare(ctx) {
+      if (apiPreferred) {
+        if (!apiClient) {
+          apiClient = await createLinkedInApiClient({ workspace: process.cwd() });
+        }
+        if (!apiClient.enabled) {
+          throw new FatalPlatformError("LinkedIn API 未启用：缺少 TIKHUB_API_KEY");
+        }
+        console.log("已启用 LinkedIn 数据源：TikHub Web V2（不需要浏览器）");
+        return;
+      }
+
       if (!ctx.accounts?.length) throw new Error("LinkedIn 缺少账号");
       const parsedAccounts = ctx.accounts.map((account) => ({
         account,
@@ -1083,6 +1280,24 @@ export function createLinkedInScraper(options: LinkedInScraperOptions = {}): Pla
         limit: ctx.limit,
         waitTimeoutMs: 45000,
       };
+
+      if (apiPreferred) {
+        if (!apiClient) throw new Error("LinkedIn API client 未初始化");
+        try {
+          if (target.kind === "company") {
+            return await scrapeCompanyViaApi(apiClient, ctx.account, target, args, maxPages);
+          }
+          if (target.kind === "personal") {
+            return await scrapePersonalViaApi(apiClient, ctx.account, target, args);
+          }
+          throw new Error(`非公司或个人主页（/company/ 或 /in/），LinkedIn API 抓取不支持：${target.url}`);
+        } catch (error: any) {
+          if (error instanceof LinkedInApiError && error.fatal) {
+            throw new FatalPlatformError(`LinkedIn API 抓取已停止：${error.message}`);
+          }
+          throw error;
+        }
+      }
 
       if (target.kind === "personal") {
         const source = { ...ctx.account, link: target.activityUrl };

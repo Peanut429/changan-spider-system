@@ -45,7 +45,7 @@ function emptyCompanyPage() {
 }
 
 test("没有动态的公司页：prepare 不报错，账号按 0 条记录", async () => {
-  const scraper = createLinkedInScraper();
+  const scraper = createLinkedInScraper({ source: "browser" });
   const page = emptyCompanyPage();
   const account = {
     account: "chery-europe-gmbh",
