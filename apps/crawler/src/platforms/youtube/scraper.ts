@@ -880,12 +880,9 @@ async function scrapeAccountViaHttp(ctx: AccountContext): Promise<AccountScrapeR
 }
 
 export function createYouTubeScraper(): PlatformScraper {
-  const initialMode = youtubeHttpMode();
   return {
     code: "youtube",
     name: "YouTube",
-    // auto / http 模式默认先走 HTTP，不预先启动浏览器；仅在 auto 降级时按需懒启动。
-    requiresBrowser: initialMode === "browser",
     async scrapeAccount(ctx: AccountContext): Promise<AccountScrapeResult> {
       const mode = youtubeHttpMode();
       if (mode !== "browser") {
@@ -900,11 +897,7 @@ export function createYouTubeScraper(): PlatformScraper {
           console.warn(`[YouTube] HTTP 抓取失败，降级到浏览器页面抓取：${error?.message || error}`);
         }
       }
-      const page = ctx.page ?? (await ctx.ensureBrowserPage?.());
-      if (!page) {
-        throw new Error("YouTube 降级到浏览器抓取失败：当前上下文未提供可用浏览器页面");
-      }
-      return scrapeAccountViaBrowser({ ...ctx, page });
+      return scrapeAccountViaBrowser(ctx);
     },
   };
 }

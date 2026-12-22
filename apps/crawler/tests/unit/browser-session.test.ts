@@ -8,7 +8,6 @@ import {
   isProfileLocked,
   openBrowserSession,
 } from "../../src/core/browser.ts";
-import { createYouTubeScraper } from "../../src/platforms/youtube/scraper.ts";
 
 function makeFakeContext() {
   let closeCalls = 0;
@@ -153,25 +152,5 @@ test("isProfileLocked inspects SingletonLock PID liveness on Unix", async () => 
     assert.equal(await isProfileLocked(dir), false);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("createYouTubeScraper only requires upfront browser in YOUTUBE_HTTP_MODE=browser", () => {
-  const prev = process.env.YOUTUBE_HTTP_MODE;
-  try {
-    delete process.env.YOUTUBE_HTTP_MODE;
-    assert.equal(createYouTubeScraper().requiresBrowser, false);
-
-    process.env.YOUTUBE_HTTP_MODE = "auto";
-    assert.equal(createYouTubeScraper().requiresBrowser, false);
-
-    process.env.YOUTUBE_HTTP_MODE = "http";
-    assert.equal(createYouTubeScraper().requiresBrowser, false);
-
-    process.env.YOUTUBE_HTTP_MODE = "browser";
-    assert.equal(createYouTubeScraper().requiresBrowser, true);
-  } finally {
-    if (prev === undefined) delete process.env.YOUTUBE_HTTP_MODE;
-    else process.env.YOUTUBE_HTTP_MODE = prev;
   }
 });

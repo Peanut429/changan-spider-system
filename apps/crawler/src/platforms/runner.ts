@@ -28,41 +28,19 @@ export async function runPlatform({
 }: RunPlatformInput): Promise<void> {
   const needsBrowser = scraper.requiresBrowser !== false;
   let session: { page: any; close: () => Promise<void> } | null = null;
-  let openingSession: Promise<{ page: any; close: () => Promise<void> }> | null = null;
+
+  if (needsBrowser) {
+    const { chromium } = await import("playwright");
+    session = await openBrowserSession(chromium, ctx.browserOptions, {
+      cdpLabel: scraper.name,
+    });
+  }
 
   const platformCtx: PlatformContext = {
     ...ctx,
     accounts,
-    page: null,
+    page: session?.page ?? null,
   };
-
-  const ensureBrowserPage = async () => {
-    if (session) return session.page;
-    if (!openingSession) {
-      openingSession = (async () => {
-        const { chromium } = await import("playwright");
-        const opened = await openBrowserSession(chromium, ctx.browserOptions, {
-          cdpLabel: scraper.name,
-        });
-        session = opened;
-        platformCtx.page = opened.page;
-        return opened;
-      })();
-    }
-    try {
-      const opened = await openingSession;
-      return opened.page;
-    } catch (error) {
-      openingSession = null;
-      throw error;
-    }
-  };
-
-  platformCtx.ensureBrowserPage = ensureBrowserPage;
-
-  if (needsBrowser) {
-    await ensureBrowserPage();
-  }
 
   try {
     await scraper.prepare?.(platformCtx);
